@@ -1,0 +1,19 @@
+[package]
+name = "antelux"
+version = "0.1.0"
+edition = "2024"
+description = "Windows 起動時に、設定で指定したフォルダーを他のプロセスが触る前に最速で削除する CLI"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Com", "Win32_UI_Shell"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+panic = "abort"
+codegen-units = 1

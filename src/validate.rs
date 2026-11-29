@@ -1,0 +1,158 @@
+//! 対象パスの検証。削除の前に必ず通す。
+//! 文字列・パスだけで決まる部分（`check_pure`・`Protected`）はファイルシステムを触らない。
+
+use crate::pin::{self, OpenError, Pinned};
+use crate::sys;
+use std::fs;
+use std::path::{Component, Path, PathBuf, Prefix};
+
+/// 正規化したパス（小文字のドライブ名 `c:` と、小文字の各要素）。
+type Norm = Vec<String>;
+
+/// 触ってはいけないフォルダーの一覧。
+pub struct Protected {
+    /// そのものも祖先も、配下も拒否する（Windows・Program Files）。
+    tree: Vec<Norm>,
+    /// そのものと祖先だけを拒否する（ProgramData・Users・プロファイル・実行ファイルのフォルダー）。
+    node: Vec<Norm>,
+    /// 保護対象の起点を取得できなかった理由。あれば全対象を拒否する。
+    deny_all: Option<String>,
+}
+
+/// 検証後の対象の状態。
+#[derive(Debug, PartialEq, Eq)]
+pub enum Found {
+    Missing,
+    Dir,
+}
+
+/// パスを正規化する。ドライブ文字付きの絶対パス以外・`..`・`.` を含むものは理由を返す。
+fn normalize(path: &Path) -> Result<Norm, String> {
+    let mut out = Norm::new();
+    let mut rooted = false;
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => match p.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    out.push(format!("{}:", (d as char).to_ascii_lowercase()));
+                }
+                _ => return Err("ドライブ文字付きの絶対パスではありません".to_string()),
+            },
+            Component::RootDir => rooted = true,
+            Component::ParentDir | Component::CurDir => {
+                return Err("`.` または `..` を含みます".to_string());
+            }
+            Component::Normal(s) => {
+                let s = s.to_string_lossy().to_lowercase();
+                if s == ".." || s == "." {
+                    return Err("`.` または `..` を含みます".to_string());
+                }
+                // Win32 は末尾の `.`・空白を無視するため、検証と実行で別のパスを指しかねない。
+                if s.ends_with('.') || s.ends_with(' ') {
+                    return Err("末尾が `.` または空白の要素を含みます".to_string());
+                }
+                out.push(s);
+            }
+        }
+    }
+    if out.is_empty() || !out[0].ends_with(':') || !rooted {
+        return Err("ドライブ文字付きの絶対パスではありません".to_string());
+    }
+    Ok(out)
+}
+
+/// `base` が `p` と同じか、その祖先か。
+fn is_prefix(base: &[String], p: &[String]) -> bool {
+    p.len() >= base.len() && p[..base.len()] == *base
+}
+
+impl Protected {
+    /// 与えたパスを保護対象にする。実在するものは実体のパスも加える。
+    pub fn new(tree: &[PathBuf], node: &[PathBuf]) -> Protected {
+        Protected {
+            tree: Self::collect(tree),
+            node: Self::collect(node),
+            deny_all: None,
+        }
+    }
+
+    /// すべての対象を拒否する保護対象（起点を取得できなかったときの安全側）。
+    pub fn denying(reason: String) -> Protected {
+        Protected {
+            tree: Vec::new(),
+            node: Vec::new(),
+            deny_all: Some(reason),
+        }
+    }
+
+    fn collect(paths: &[PathBuf]) -> Vec<Norm> {
+        let mut out = Vec::new();
+        for p in paths {
+            out.extend(normalize(p).ok());
+            if let Some(n) = fs::canonicalize(p).ok().and_then(|c| normalize(&c).ok()) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// 実行環境の保護対象。SYSTEM で動くため、ユーザー別の環境変数には頼らない。
+    /// 起点は環境変数ではなく Win32 API から取る（環境変数を変えて保護を外せないようにするため）。
+    /// 取得に失敗したときは、安全側として全対象を拒否する。
+    pub fn from_system(exe_dir: &Path) -> Protected {
+        let f = match sys::system_folders() {
+            Ok(f) => f,
+            Err(e) => return Protected::denying(e),
+        };
+        let tree = vec![f.windows, f.program_files, f.program_files_x86];
+        let mut node = vec![f.program_data, f.users.clone(), exe_dir.to_path_buf()];
+        if let Ok(rd) = fs::read_dir(&f.users) {
+            node.extend(rd.flatten().map(|e| e.path()));
+        }
+        Protected::new(&tree, &node)
+    }
+}
+
+/// 文字列だけで決まる検証。通ればパスの正規化形を返す。
+pub fn check_pure(path: &Path, prot: &Protected) -> Result<Norm, String> {
+    if let Some(reason) = &prot.deny_all {
+        return Err(format!("保護対象を取得できないため拒否します: {reason}"));
+    }
+    let n = normalize(path)?;
+    if n.len() < 2 {
+        return Err("ドライブのルートです".to_string());
+    }
+    for t in &prot.tree {
+        if is_prefix(&n, t) || is_prefix(t, &n) {
+            return Err("保護されたフォルダーそのもの・祖先・配下です".to_string());
+        }
+    }
+    for t in &prot.node {
+        if is_prefix(&n, t) {
+            return Err("保護されたフォルダーそのもの・祖先です".to_string());
+        }
+    }
+    Ok(n)
+}
+
+/// 対象を開いて固定し、ハンドルから得た実体のパスにも検証をかける。存在しなければ `None`（誤りではない）。
+/// 返した `Pinned` を持っている間は、対象を差し替えられない。
+pub fn open_checked(path: &Path, prot: &Protected) -> Result<Option<Pinned>, String> {
+    check_pure(path, prot)?;
+    let pin = match pin::open_dir(path) {
+        Ok(p) => p,
+        Err(OpenError::Missing) => return Ok(None),
+        Err(OpenError::Rejected(e)) => return Err(e),
+    };
+    // 親のリンクや短い名前を解決した実体でも、保護対象でないことを確かめる。
+    check_pure(&pin.real, prot).map_err(|e| format!("実体 {}: {e}", pin.real.display()))?;
+    Ok(Some(pin))
+}
+
+/// 削除の前に通す検証（ハンドルはすぐ閉じる）。存在しなければ `Found::Missing`（誤りではない）。
+pub fn validate(path: &Path, prot: &Protected) -> Result<Found, String> {
+    Ok(match open_checked(path, prot)? {
+        Some(_) => Found::Dir,
+        None => Found::Missing,
+    })
+}

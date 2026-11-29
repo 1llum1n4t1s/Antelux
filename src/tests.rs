@@ -1,0 +1,252 @@
+//! 単体テスト。パス判定（ファイルシステムを触らない部分）と、時刻を注入した起動後時間のガード。
+
+use crate::app::{Ctx, SweepArgs, run};
+use crate::pin;
+use crate::validate::{Found, Protected, check_pure, validate};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn fixture(name: &str) -> PathBuf {
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir()
+        .join("antelux-tests")
+        .join(format!("{}-{t}-{name}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn prot() -> Protected {
+    Protected::new(
+        &[
+            PathBuf::from(r"C:\Windows"),
+            PathBuf::from(r"C:\Program Files"),
+        ],
+        &[
+            PathBuf::from(r"C:\Users"),
+            PathBuf::from(r"C:\Users\IMT"),
+            PathBuf::from(r"D:\tools\antelux"),
+        ],
+    )
+}
+
+#[test]
+fn 拒否されるパスの各種() {
+    let p = prot();
+    let bad = [
+        r"foo\bar",
+        r"C:",
+        r"C:foo",
+        r"C:\",
+        r"\\server\share\x",
+        r"\\.\C:\x",
+        r"C:\a\..\b",
+        r"\\?\C:\a\..\b",
+        r"C:\Windows",
+        r"c:\WINDOWS\System32",
+        r"C:\Windows\",
+        r"C:\Program Files",
+        r"C:\Program Files\App\x",
+        r"C:\Users",
+        r"C:\Users\IMT",
+        r"c:\users\imt",
+        r"D:\tools\antelux",
+        r"D:\tools",
+        r"D:\",
+        r"\\?\C:\Windows\Temp",
+        r"D:\data\x.",
+        r"D:\data\x ",
+        r"D:\data\x...\y",
+        r"D:\data \y",
+        r"D:\data. \y",
+    ];
+    for s in bad {
+        assert!(check_pure(Path::new(s), &p).is_err(), "拒否されるべき: {s}");
+    }
+}
+
+#[test]
+fn 許可されるパスの各種() {
+    let p = prot();
+    let ok = [
+        r"C:\Users\IMT\AppData\Local\Temp",
+        r"C:\Users\Other",
+        r"D:\data\tmp",
+        r"C:\Program Files Foo",
+        r"D:\tools\antelux\sub",
+        r"\\?\D:\data",
+    ];
+    for s in ok {
+        assert!(check_pure(Path::new(s), &p).is_ok(), "許可されるべき: {s}");
+    }
+}
+
+#[test]
+fn 実在の検証は存在しなければ何もせず_ファイルは拒否する() {
+    let base = fixture("validate");
+    let p = Protected::new(&[], &[]);
+    assert_eq!(validate(&base.join("none"), &p), Ok(Found::Missing));
+    assert_eq!(validate(&base, &p), Ok(Found::Dir));
+    let f = base.join("file.txt");
+    fs::write(&f, b"x").unwrap();
+    assert!(validate(&f, &p).is_err());
+}
+
+fn ctx(uptime: fn() -> u64, base: &Path) -> Ctx {
+    Ctx {
+        uptime_ms: uptime,
+        exe_dir: base.join("exe"),
+        log_dir: base.join("logs"),
+        protected: Protected::new(&[], &[]),
+    }
+}
+
+/// target に1ファイルを置き、そのパスと設定ファイルのパスを返す。
+fn setup(base: &Path) -> (PathBuf, PathBuf) {
+    let target = base.join("target");
+    fs::create_dir_all(&target).unwrap();
+    let file = target.join("a.txt");
+    fs::write(&file, b"x").unwrap();
+    let cfg = base.join("config.toml");
+    fs::write(&cfg, format!("[[target]]\npath = '{}'\n", target.display())).unwrap();
+    (file, cfg)
+}
+
+fn args(cfg: &Path, dry_run: bool, force: bool) -> SweepArgs {
+    SweepArgs {
+        dry_run,
+        force,
+        config: Some(cfg.to_path_buf()),
+    }
+}
+
+#[test]
+fn 起動後600秒を超えると拒否して何も消さず_forceなら通る() {
+    let base = fixture("guard");
+    let (file, cfg) = setup(&base);
+    let late = ctx(|| 600_001, &base);
+    assert_eq!(run(&args(&cfg, false, false), &late), 2);
+    assert!(file.exists());
+    assert_eq!(run(&args(&cfg, false, true), &late), 0);
+    assert!(!file.exists());
+}
+
+#[test]
+fn 起動後600秒以内なら通り_dry_runは超えていても何も変えない() {
+    let base = fixture("guard-ok");
+    let (file, cfg) = setup(&base);
+    let late = ctx(|| 9_999_999, &base);
+    assert_eq!(run(&args(&cfg, true, false), &late), 0);
+    assert!(file.exists());
+    assert!(!base.join("logs").exists());
+    let early = ctx(|| 600_000, &base);
+    assert_eq!(run(&args(&cfg, false, false), &early), 0);
+    assert!(!file.exists());
+    assert!(base.join("target").exists());
+}
+
+fn junction(link: &Path, to: &Path) {
+    let st = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(to)
+        .output()
+        .unwrap();
+    assert!(st.status.success(), "mklink に失敗");
+}
+
+#[test]
+fn 固定中のフォルダーは改名も削除もできず_閉じれば可能() {
+    let base = fixture("pin");
+    let d = base.join("d");
+    fs::create_dir(&d).unwrap();
+    let pin = pin::open_dir(&d).unwrap();
+    assert!(
+        fs::rename(&d, base.join("moved")).is_err(),
+        "改名できてしまった"
+    );
+    assert!(fs::remove_dir(&d).is_err(), "削除できてしまった");
+    // 固定中でも、中の作成・削除はできる（退避フォルダーの子の削除を妨げない）。
+    fs::write(d.join("x"), b"1").unwrap();
+    fs::remove_file(d.join("x")).unwrap();
+    // 実体のパスはハンドルから得る。
+    assert!(
+        pin.real
+            .to_string_lossy()
+            .to_lowercase()
+            .ends_with("-pin\\d"),
+        "{}",
+        pin.real.display()
+    );
+    drop(pin);
+    fs::rename(&d, base.join("moved")).unwrap();
+}
+
+#[test]
+fn 固定はリンク_ファイル_不在を区別する() {
+    let base = fixture("pin-kinds");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let link = base.join("link");
+    junction(&link, &outside);
+    assert!(matches!(
+        pin::open_dir(&link),
+        Err(pin::OpenError::Rejected(_))
+    ));
+    let f = base.join("f.txt");
+    fs::write(&f, b"x").unwrap();
+    assert!(matches!(
+        pin::open_dir(&f),
+        Err(pin::OpenError::Rejected(_))
+    ));
+    assert!(matches!(
+        pin::open_dir(&base.join("none")),
+        Err(pin::OpenError::Missing)
+    ));
+    // 親がリンクでも、実体のパスはリンク先になる。
+    let via = base.join("link2");
+    junction(&via, &base);
+    let p = pin::open_dir(&via.join("outside")).unwrap();
+    assert!(!p.real.to_string_lossy().to_lowercase().contains("link2"));
+}
+
+#[test]
+fn 差し替えられたリンクへの_remove_dir_はリンクを外すだけ() {
+    let base = fixture("rmdir-link");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let link = base.join("t");
+    junction(&link, &outside);
+    fs::remove_dir(&link).unwrap();
+    assert!(!link.exists());
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn 保護対象を取得できないときは全対象を拒否する() {
+    let base = fixture("deny");
+    let p = Protected::denying("テスト".to_string());
+    assert!(check_pure(&base, &p).is_err());
+    assert!(validate(&base, &p).is_err());
+    // 本番の取得は成功し、Windows フォルダーを保護する。
+    let real = Protected::from_system(Path::new(r"D:\tools\antelux"));
+    assert!(check_pure(Path::new(r"C:\Windows\System32"), &real).is_err());
+    assert!(check_pure(&base, &real).is_ok());
+}
+
+#[test]
+fn 設定の誤りは終了コード2() {
+    let base = fixture("badcfg");
+    let c = ctx(|| 0, &base);
+    let cfg = base.join("config.toml");
+    // 存在しない設定・未知のキー・target が0件。
+    assert_eq!(run(&args(&cfg, true, false), &c), 2);
+    fs::write(&cfg, "[[target]]\npath = 'D:\\x'\nbogus = 1\n").unwrap();
+    assert_eq!(run(&args(&cfg, true, false), &c), 2);
+    fs::write(&cfg, "").unwrap();
+    assert_eq!(run(&args(&cfg, true, false), &c), 2);
+}

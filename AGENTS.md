@@ -1,0 +1,18 @@
+# Anteluxの開発
+
+Windows の起動時に、設定したフォルダー（主に TEMP）を最速で消すCLI。利用者向けの説明は[README](README.md)、設計は[DESIGN.md](DESIGN.md)、変更履歴は[CHANGELOG.md](CHANGELOG.md)。Rustの版は[`rust-toolchain.toml`](rust-toolchain.toml)、依存の解決は`Cargo.lock`に従う。
+
+## 共通の規則
+
+- 削除はAntelux自身が直接行う。Prunletを呼ばない（起動時の速度のため）。ごみ箱を経由しない。消したものは戻せない前提で作る。
+- 開発中に実データへ向けてよいのは`sweep --dry-run`だけ。実削除は`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`のfixtureでだけ確かめる。テストでも、実在のフォルダーを指す設定は`--dry-run`でだけ使う。
+- 本番のバイナリに、ガード（起動後600秒・対象の検証）を無効にする設定・環境変数を足さない。`--force`が無視できるのは起動後600秒のガードだけで、対象の検証は無効にできない。
+- 保護対象の場所（`%SystemRoot%`・Program Files・ProgramData・ユーザーのフォルダー等）は、環境変数から取らずWin32 APIから取る。
+- 処理順は「引数・設定の読み込み→全対象の検証→（`--dry-run`ならここで終了）→起動後600秒のガード→削除」。検証は全件を先に行い、1件でも拒否があれば何も消さない。
+- 検証した対象フォルダーと退避フォルダーは、ハンドルで開いて（削除の共有なし）処理が終わるまで持つ。`whole`は親フォルダーへ改名せず、退避と削除の後に対象自体を外す。
+- 件数・サイズを数える処理を足さない（最速にするため）。
+- リンク（ジャンクション等）は外すだけで辿らない。
+- 窓を出さない。`#![windows_subsystem = "windows"]`を保つ。
+- Cargo target・TEMP/TMP・fixtureはリポジトリ外の絶対パスへ置く。ビルドは`CARGO_TARGET_DIR=%TEMP%\antelux-build\target`（展開した絶対パス）を指定する。TEMP/TMPは上書き・未設定にしない。リポジトリ直下に`target`を作らない。
+- テストの疑似データは`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`に作る。溜まったら`%TEMP%\antelux-tests`をPrunlet CLIで`delete --recursive`する（開発者の手作業で、Antelux本体は呼ばない）。
+- コードコメントは日本語。cccc（`cccc <パス>`の`cognitive`）が5以下で正規表現のない関数にはテストを書かない。
