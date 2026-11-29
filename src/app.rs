@@ -39,10 +39,10 @@ pub struct Ctx {
 
 fn report_failures(log: &mut Logger, failures: &[(PathBuf, String)]) {
     for (p, e) in failures.iter().take(MAX_FAILURE_LINES) {
-        log.line(&format!("  消せません: {}: {e}", p.display()));
+        log.warn(&format!("  消せません: {}: {e}", p.display()));
     }
     if failures.len() > MAX_FAILURE_LINES {
-        log.line(&format!(
+        log.warn(&format!(
             "  （上限のため残り {} 件の記録を省略）",
             failures.len() - MAX_FAILURE_LINES
         ));
@@ -58,13 +58,13 @@ fn validate_all(cfg: &config::Config, args: &SweepArgs, ctx: &Ctx, log: &mut Log
         let mode = t.mode.name();
         match validate::validate(&t.path, &ctx.protected) {
             Err(e) => {
-                log.line(&format!("拒否: {shown} ({mode}): {e}"));
+                log.error(&format!("拒否: {shown} ({mode}): {e}"));
                 all_ok = false;
             }
-            Ok(Found::Missing) if args.dry_run => log.line(&format!(
+            Ok(Found::Missing) if args.dry_run => log.info(&format!(
                 "対象なし: {shown} ({mode}): 存在しないので何もしません"
             )),
-            Ok(Found::Dir) if args.dry_run => log.line(&format!("検証OK: {shown} ({mode})")),
+            Ok(Found::Dir) if args.dry_run => log.info(&format!("検証OK: {shown} ({mode})")),
             Ok(_) => {}
         }
     }
@@ -79,7 +79,12 @@ pub fn run(args: &SweepArgs, ctx: &Ctx) -> i32 {
     };
     let code = run_inner(args, ctx, &mut log);
     if !args.dry_run {
-        log.line(&format!("終了コード {code}"));
+        let msg = format!("終了コード {code}");
+        if code == 0 {
+            log.info(&msg);
+        } else {
+            log.error(&msg);
+        }
     }
     code
 }
@@ -92,12 +97,12 @@ fn run_inner(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> i32 {
     let cfg = match config::load(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
-            log.line(&e);
+            log.error(&e);
             return 2;
         }
     };
     if !args.dry_run {
-        log.line(&format!(
+        log.info(&format!(
             "開始（起動後 {} 秒、対象 {} 件）",
             (ctx.uptime_ms)() / 1000,
             cfg.target.len()
@@ -106,7 +111,7 @@ fn run_inner(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> i32 {
     // 1段階目: 全対象を検証する。1件でも拒否があれば何も消さない。
     if !validate_all(&cfg, args, ctx, log) {
         if !args.dry_run {
-            log.line("拒否された対象があるため、何も消しません");
+            log.error("拒否された対象があるため、何も消しません");
         }
         return 2;
     }
@@ -115,7 +120,7 @@ fn run_inner(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> i32 {
     }
     let up = (ctx.uptime_ms)();
     if up > BOOT_WINDOW_MS && !args.force {
-        log.line(&format!(
+        log.error(&format!(
             "起動後 {} 秒が上限 {} 秒を超えているため拒否します（--force で無視）",
             up / 1000,
             BOOT_WINDOW_MS / 1000
@@ -130,13 +135,13 @@ fn run_inner(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> i32 {
         let pin = match validate::open_checked(&t.path, &ctx.protected) {
             Ok(Some(p)) => p,
             Ok(None) => {
-                log.line(&format!(
+                log.info(&format!(
                     "対象なし: {shown} ({mode}): 存在しないので何もしません"
                 ));
                 continue;
             }
             Err(e) => {
-                log.line(&format!("拒否: {shown} ({mode}): 削除直前の再検証: {e}"));
+                log.error(&format!("拒否: {shown} ({mode}): 削除直前の再検証: {e}"));
                 rejected = true;
                 continue;
             }
@@ -148,14 +153,22 @@ fn run_inner(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> i32 {
         match &out.fatal {
             Some(e) => {
                 failed = true;
-                log.line(&format!(
+                log.error(&format!(
                     "失敗: {shown} ({mode}) {ms}ms: 処理できません: {e}"
                 ));
             }
-            None => log.line(&format!(
-                "完了: {shown} ({mode}) {ms}ms 消せなかった項目 {}",
-                out.failures.len()
-            )),
+            None => {
+                let msg = format!(
+                    "完了: {shown} ({mode}) {ms}ms 消せなかった項目 {}",
+                    out.failures.len()
+                );
+                // 使用中で残るのは想定内（終了コード0）なので WARN。
+                if out.failures.is_empty() {
+                    log.info(&msg);
+                } else {
+                    log.warn(&msg);
+                }
+            }
         }
         report_failures(log, &out.failures);
     }
@@ -174,7 +187,7 @@ pub fn system_ctx() -> Ctx {
         .unwrap_or_default();
     Ctx {
         uptime_ms: crate::sys::uptime_ms,
-        log_dir: exe_dir.join("logs"),
+        log_dir: crate::log::default_dir(),
         protected: Protected::from_system(&exe_dir),
         exe_dir,
     }

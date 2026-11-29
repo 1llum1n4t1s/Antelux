@@ -75,6 +75,85 @@ fn names(dir: &Path) -> Vec<String> {
     v
 }
 
+/// 実行ファイルのフォルダーの logs にある全ログのうち、`token` を含む行。
+/// ログは他のテストと共有するため、テストごとに一意な語（fixture のパスなど）で絞る。
+fn log_lines_with(token: &str) -> Vec<String> {
+    let dir = Path::new(env!("CARGO_BIN_EXE_antelux"))
+        .parent()
+        .unwrap()
+        .join("logs");
+    let mut out = Vec::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let text = fs::read_to_string(e.path()).unwrap_or_default();
+        out.extend(
+            text.lines()
+                .filter(|l| l.contains(token))
+                .map(str::to_string),
+        );
+    }
+    out
+}
+
+fn unique(name: &str) -> String {
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("{name}-{}-{t}", std::process::id())
+}
+
+#[test]
+fn 引数の誤りは終了コード2でログにerrorが残る() {
+    let token = unique("bogusopt");
+    let o = Command::new(env!("CARGO_BIN_EXE_antelux"))
+        .arg("sweep")
+        .arg(format!("--{token}"))
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 2);
+    let lines = log_lines_with(&token);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(" ERROR ") && l.contains("引数の誤り")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn helpとversionは終了コード0() {
+    for flag in ["--help", "--version"] {
+        let o = Command::new(env!("CARGO_BIN_EXE_antelux"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 0, "{flag}");
+    }
+}
+
+#[test]
+fn 拒否と設定の誤りはerror行で残る() {
+    let base = fixture("log-error");
+    let token = unique("relative");
+    let cfg = write_config(&base, &[(Path::new(&token), "contents")]);
+    let o = antelux(&cfg, &["--force"]);
+    assert_eq!(code(&o), 2, "{}", stdout(&o));
+    let lines = log_lines_with(&token);
+    assert!(
+        lines.iter().any(|l| l.contains(" ERROR 拒否:")),
+        "{lines:?}"
+    );
+    // 設定の誤り（ログ行に設定ファイルのパスが入る）。
+    let bad = base.join("bad.toml");
+    fs::write(&bad, "[[target]]\npath = 'D:\\x'\nextra = 1\n").unwrap();
+    assert_eq!(code(&antelux(&bad, &["--force"])), 2);
+    let lines = log_lines_with(&bad.display().to_string());
+    assert!(
+        lines.iter().any(|l| l.contains(" ERROR 設定が不正です")),
+        "{lines:?}"
+    );
+}
+
 fn junction(link: &Path, to: &Path) {
     let st = Command::new("cmd")
         .args(["/d", "/c", "mklink", "/J"])
@@ -174,6 +253,16 @@ fn 開いたままのファイルがあっても残りは消えて終了コー�
     assert_eq!(code(&o), 0, "{}", stdout(&o));
     assert_eq!(names(&t), vec!["locked.txt".to_string()]);
     assert!(stdout(&o).contains("消せなかった項目 1"), "{}", stdout(&o));
+    // 使用中で残るのは想定内なので、完了行・消せません行は WARN。
+    assert!(stdout(&o).contains(" WARN  完了:"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains(" WARN    消せません:"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(!stdout(&o).contains(" ERROR "), "{}", stdout(&o));
+    let lines = log_lines_with(&t.display().to_string());
+    assert!(lines.iter().any(|l| l.contains(" WARN ")), "{lines:?}");
 }
 
 #[test]

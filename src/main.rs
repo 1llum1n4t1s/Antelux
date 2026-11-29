@@ -44,11 +44,20 @@ enum Cmd {
 
 fn main() -> ExitCode {
     console::attach_parent_console();
+    log::install_panic_hook(log::default_dir());
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
             let _ = e.print();
-            return ExitCode::from(if e.use_stderr() { 2 } else { 0 });
+            if !e.use_stderr() {
+                // --help・--version はログを作らない。
+                return ExitCode::from(0);
+            }
+            // 窓なしのタスクでは誰にも見えないため、引数の誤りをログへ残す。
+            let mut log = log::Logger::open_file_only(&log::default_dir());
+            log.error(&format!("引数の誤り: {}", log::one_line(&e.to_string())));
+            log.error("終了コード 2");
+            return ExitCode::from(2);
         }
     };
     let Cmd::Sweep(args) = cli.cmd;
