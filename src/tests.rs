@@ -161,10 +161,16 @@ fn 例外の2つはそのものだけ許可し_それ以外は拒否のまま() 
         r"C:\Windows\SoftwareDistribution",
         r"\\?\C:\Windows\SOFTWAREDISTRIBUTION",
         r"C:\Windows\Prefetch\",
+        r"C:\Windows\Temp",
+        r"c:\windows\TEMP",
+        r"\\?\C:\Windows\Temp",
     ] {
         assert!(check_pure(Path::new(s), &p).is_ok(), "許可されるべき: {s}");
     }
     for s in [
+        r"C:\Windows\Temp\sub",
+        r"C:\Windows\Temp2",
+        r"C:\Windows\Temporary",
         r"C:\Windows\SoftwareDistribution\Download",
         r"C:\Windows\Prefetch\sub",
         r"C:\Windows\Prefetch2",
@@ -172,16 +178,30 @@ fn 例外の2つはそのものだけ許可し_それ以外は拒否のまま() 
         r"C:\Windows\SoftwareDistributionOld",
         r"C:\Windows",
         r"C:\Windows\System32",
-        r"C:\Windows\Temp",
         r"C:\Windows\x\Prefetch",
         r"C:\",
     ] {
         assert!(check_pure(Path::new(s), &p).is_err(), "拒否されるべき: {s}");
     }
-    // 例外を足さない保護では、2つとも拒否のまま。
-    for s in [r"C:\Windows\Prefetch", r"C:\Windows\SoftwareDistribution"] {
+    // 例外を足さない保護では、3つとも拒否のまま。
+    for s in [
+        r"C:\Windows\Prefetch",
+        r"C:\Windows\SoftwareDistribution",
+        r"C:\Windows\Temp",
+    ] {
         assert!(check_pure(Path::new(s), &prot()).is_err(), "{s}");
     }
+    // 例外が免れるのは Windows フォルダー起点の判定だけ。別の保護（ここでは Windows\Temp 自身）は通さない。
+    let other = Protected::new(
+        &[
+            PathBuf::from(r"C:\Windows"),
+            PathBuf::from(r"C:\Windows\Temp"),
+        ],
+        &[],
+    )
+    .with_windows_exceptions(Path::new(r"C:\Windows"));
+    assert!(check_pure(Path::new(r"C:\Windows\Prefetch"), &other).is_ok());
+    assert!(check_pure(Path::new(r"C:\Windows\Temp"), &other).is_err());
 }
 
 #[test]

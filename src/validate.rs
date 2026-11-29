@@ -19,6 +19,8 @@ pub struct Protected {
     deny_all: Option<String>,
     /// 保護対象の配下でも、そのものだけは許可するフォルダー（完全一致）。
     exempt: Vec<Norm>,
+    /// 例外の起点の Windows フォルダー（tree のうち、例外で判定を飛ばす対象）。
+    windows: Vec<Norm>,
 }
 
 /// 検証後の対象の状態。
@@ -76,6 +78,7 @@ impl Protected {
             node: Self::collect(node),
             deny_all: None,
             exempt: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -86,6 +89,7 @@ impl Protected {
             node: Vec::new(),
             deny_all: Some(reason),
             exempt: Vec::new(),
+            windows: Vec::new(),
         }
     }
 
@@ -123,6 +127,7 @@ impl Protected {
         let mut bases = Self::collect(&[windows.to_path_buf()]);
         bases.dedup();
         for base in bases {
+            self.windows.push(base.clone());
             for name in EXEMPT_UNDER_WINDOWS {
                 let mut n = base.clone();
                 n.push(name.to_string());
@@ -134,7 +139,7 @@ impl Protected {
 }
 
 /// 本人の決定で、Windows フォルダー直下のうち「そのもの」だけ消せるフォルダー（小文字）。
-const EXEMPT_UNDER_WINDOWS: [&str; 2] = ["prefetch", "softwaredistribution"];
+const EXEMPT_UNDER_WINDOWS: [&str; 3] = ["prefetch", "softwaredistribution", "temp"];
 
 /// 文字列だけで決まる検証。通ればパスの正規化形を返す。
 pub fn check_pure(path: &Path, prot: &Protected) -> Result<Norm, String> {
@@ -146,11 +151,14 @@ pub fn check_pure(path: &Path, prot: &Protected) -> Result<Norm, String> {
         return Err("ドライブのルートです".to_string());
     }
     // 例外のフォルダー「そのもの」だけは、Windows フォルダー配下の拒否を免れる（完全一致のみ）。
-    if !prot.exempt.contains(&n) {
-        for t in &prot.tree {
-            if is_prefix(&n, t) || is_prefix(t, &n) {
-                return Err("保護されたフォルダーそのもの・祖先・配下です".to_string());
-            }
+    // 免れるのは Windows フォルダーを起点にした tree の判定だけで、Program Files 側の判定は例外でも通す。
+    let exempt = prot.exempt.contains(&n);
+    for t in &prot.tree {
+        if exempt && prot.windows.contains(t) {
+            continue;
+        }
+        if is_prefix(&n, t) || is_prefix(t, &n) {
+            return Err("保護されたフォルダーそのもの・祖先・配下です".to_string());
         }
     }
     for t in &prot.node {
@@ -168,7 +176,7 @@ pub fn open_checked(path: &Path, prot: &Protected) -> Result<Option<Pinned>, Str
     let pin = match pin::open_dir(path) {
         Ok(p) => p,
         Err(OpenError::Missing) => return Ok(None),
-        Err(OpenError::Rejected(e)) => return Err(e),
+        Err(OpenError::Rejected(e) | OpenError::Denied(e)) => return Err(e),
     };
     // 親のリンクや短い名前を解決した実体でも、保護対象でないことを確かめる。
     check_pure(&pin.real, prot).map_err(|e| format!("実体 {}: {e}", pin.real.display()))?;

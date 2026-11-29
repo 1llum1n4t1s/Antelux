@@ -49,6 +49,8 @@ pub enum OpenError {
     Missing,
     /// リンク・フォルダー以外・開けないなど、使ってはいけない。
     Rejected(String),
+    /// アクセス権が無くて開けない（`open_raw` だけが返す。`open_dir`・`open_stash_dir` が `Rejected` に直す）。
+    Denied(String),
 }
 
 /// 種類を確かめずに開く（リンク自身も開く）。`extra` は追加のアクセス権。
@@ -61,9 +63,7 @@ pub(crate) fn open_raw(path: &Path, extra: u32) -> Result<Pinned, OpenError> {
         .open(path)
         .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => OpenError::Missing,
-            io::ErrorKind::PermissionDenied => OpenError::Rejected(format!(
-                "開けません（アクセス拒否）: {e}。保護対象としての拒否ではありません。管理者または SYSTEM で実行すると結果が変わり得ます"
-            )),
+            io::ErrorKind::PermissionDenied => OpenError::Denied(e.to_string()),
             _ => OpenError::Rejected(format!("開けません: {e}")),
         })?;
     let real = final_path(&file)
@@ -154,12 +154,23 @@ fn require_plain_dir(p: Pinned) -> Result<Pinned, OpenError> {
 
 /// `path` をフォルダーとして開いて固定する。最後の要素がリンクなら、辿らずにリンク自身を開いて拒否する。
 pub fn open_dir(path: &Path) -> Result<Pinned, OpenError> {
-    require_plain_dir(open_raw(path, 0)?)
+    let p = open_raw(path, 0).map_err(|e| match e {
+        // 対象を開く場面だけ、保護対象の拒否との違いを説明する。
+        OpenError::Denied(m) => OpenError::Rejected(format!(
+            "開けません（アクセス拒否）: {m}。保護対象としての拒否ではありません。管理者または SYSTEM で実行すると結果が変わり得ます"
+        )),
+        other => other,
+    })?;
+    require_plain_dir(p)
 }
 
 /// 退避フォルダーを開いて固定する（所有者を確かめるため `READ_CONTROL` 付き）。
 pub fn open_stash_dir(path: &Path) -> Result<Pinned, OpenError> {
-    require_plain_dir(open_raw(path, READ_CONTROL)?)
+    let p = open_raw(path, READ_CONTROL).map_err(|e| match e {
+        OpenError::Denied(m) => OpenError::Rejected(format!("開けません（アクセス拒否）: {m}")),
+        other => other,
+    })?;
+    require_plain_dir(p)
 }
 
 /// 保護された DACL（`STASH_SDDL`）で新規にフォルダーを作る。既存なら失敗する。
