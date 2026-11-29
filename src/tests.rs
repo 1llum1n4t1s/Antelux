@@ -227,6 +227,71 @@ fn 差し替えられたリンクへの_remove_dir_はリンクを外すだけ()
 }
 
 #[test]
+fn 退避フォルダーは新規に作って確認でき_既存の名前は流用しない() {
+    let base = fixture("stash-ok");
+    let t = pin::open_dir(&base).unwrap();
+    let stash = t.real.join(".antelux-a");
+    let sp = crate::sweep::open_stash(&t, &stash).unwrap();
+    // 固定中は改名も削除もできない。
+    assert!(fs::rename(&stash, t.real.join("x")).is_err());
+    assert!(fs::remove_dir(&stash).is_err());
+    // 同じ名前は流用せず失敗する。
+    assert!(crate::sweep::open_stash(&t, &stash).is_err());
+    drop(sp);
+    fs::remove_dir(&stash).unwrap();
+}
+
+#[test]
+fn 退避フォルダーの確認は_所有者_実体パス_対象の属性の不一致で失敗する() {
+    let base = fixture("stash-verify");
+    let t = pin::open_dir(&base).unwrap();
+    let stash = t.real.join(".antelux-b");
+    pin::create_dir_protected(&stash).unwrap();
+    let sp = pin::open_stash_dir(&stash).unwrap();
+    assert!(pin::verify_stash(&t, &sp, &stash).is_ok());
+    // (ii) 期待する実体のパスと違う。
+    let other = t.real.join(".antelux-other");
+    assert!(pin::verify_stash(&t, &sp, &other).is_err());
+    // (iii) 固定している対象がリンクに変わっている（リンク自身を開いて代用）。
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    let link = base.join("link");
+    junction(&link, &outside);
+    let as_link = pin::open_raw(&link, 0).unwrap();
+    assert!(as_link.is_reparse().unwrap());
+    let err = pin::verify_stash(&as_link, &sp, &stash).unwrap_err();
+    assert!(err.contains("リンク"), "{err}");
+    // (i) 他人（TrustedInstaller など）が所有するフォルダーは所有者が一致しない。
+    let sys = pin::open_raw(Path::new(r"C:\Windows"), 0x20000).unwrap();
+    assert!(!sys.owner_is_self().unwrap());
+    assert!(pin::verify_stash(&t, &sys, &sys.real).is_err());
+}
+
+#[test]
+fn 退避名にリンクやファイルが置かれていたら_何も消さず処理できない() {
+    use crate::config::Mode;
+    let base = fixture("stash-planted");
+    let t = base.join("t");
+    fs::create_dir(&t).unwrap();
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    fs::write(t.join("a.txt"), b"a").unwrap();
+    junction(&t.join(".antelux-j"), &outside);
+    fs::write(t.join(".antelux-f"), b"f").unwrap();
+    for tag in ["j", "f"] {
+        for mode in [Mode::Contents, Mode::Whole] {
+            let out = crate::sweep::sweep_target(pin::open_dir(&t).unwrap(), mode, tag);
+            assert!(out.fatal.is_some(), "{tag}");
+            assert!(out.failures.is_empty());
+            assert!(t.join("a.txt").exists(), "{tag}: 何も消えないはず");
+            assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        }
+    }
+    assert!(t.exists());
+}
+
+#[test]
 fn 保護対象を取得できないときは全対象を拒否する() {
     let base = fixture("deny");
     let p = Protected::denying("テスト".to_string());

@@ -273,7 +273,8 @@ fn 拒否の理由は全件ぶん出る() {
     put(&file, b"x");
     let rel = PathBuf::from("relative");
     let cfg = write_config(&base, &[(&file, "contents"), (&rel, "whole")]);
-    let o = antelux(&cfg, &["--force"]);
+    // 相対パスは実行時のカレントに依存するため、必ず --dry-run で確かめる。
+    let o = antelux(&cfg, &["--dry-run"]);
     assert_eq!(code(&o), 2, "{}", stdout(&o));
     assert_eq!(stdout(&o).matches("拒否:").count(), 2, "{}", stdout(&o));
 }
