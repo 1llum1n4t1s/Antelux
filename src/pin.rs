@@ -61,6 +61,9 @@ pub(crate) fn open_raw(path: &Path, extra: u32) -> Result<Pinned, OpenError> {
         .open(path)
         .map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => OpenError::Missing,
+            io::ErrorKind::PermissionDenied => OpenError::Rejected(format!(
+                "開けません（アクセス拒否）: {e}。保護対象としての拒否ではありません。管理者または SYSTEM で実行すると結果が変わり得ます"
+            )),
             _ => OpenError::Rejected(format!("開けません: {e}")),
         })?;
     let real = final_path(&file)

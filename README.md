@@ -46,10 +46,19 @@ antelux sweep --config D:\x\config.toml # 設定ファイルを指定
 
 - 相対パス・UNC・`\\.\`、ドライブのルート、`..` を含むパス、いずれかの要素の末尾が `.` か空白のパス
 - 対象自身が reparse point
-- `%SystemRoot%` と Program Files（2種）の、そのもの・祖先・配下すべて（`C:\Windows\Temp` も不可）
+- `%SystemRoot%` と Program Files（2種）の、そのもの・祖先・配下すべて（`C:\Windows\Temp` も不可）。ただし例外として、`C:\Windows\Prefetch` と `C:\Windows\SoftwareDistribution` の「そのもの」だけは対象にできます（下記）
 - ProgramData・`C:\Users`・各ユーザーのプロファイル直下・実行ファイルのあるフォルダーの、そのもの・祖先
 
 保護対象の場所は環境変数ではなく Windows の API から取ります。
+
+#### 例外（そのものだけ）
+
+本人の決定により、Windows フォルダー直下の次の2つだけは、フォルダーそのものを対象にできます。コードに固定した一覧で、設定や環境変数では増やせません。その配下のサブフォルダー（例: `SoftwareDistribution\Download`）、`Prefetch2` のような名前が前方一致するだけの別フォルダー、Windows フォルダーのほかの配下・Windows フォルダー自身は、今までどおり拒否します。対象自身が reparse point なら拒否するなど、ほかの検証も同じです。
+
+- `C:\Windows\SoftwareDistribution`: 消すと Windows Update の履歴表示が消えます（次回の確認で作り直されます）。サービスが使用中だと一部が残ります（終了コード0、ログに WARN）。
+- `C:\Windows\Prefetch`: 消しても作り直されますが、しばらくアプリの起動が遅くなります。
+
+一般権限で `--dry-run` すると、フォルダーの ACL によっては「開けません（アクセス拒否）」になることがあります（保護対象としての拒否ではありません）。管理者または SYSTEM で実行すると結果が変わり得ます。
 
 ### 注意
 

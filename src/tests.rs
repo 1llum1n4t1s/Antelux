@@ -148,6 +148,81 @@ fn 起動後600秒以内なら通り_dry_runは超えていても何も変えな
     assert!(base.join("target").exists());
 }
 
+fn prot_with_exceptions() -> Protected {
+    prot().with_windows_exceptions(Path::new(r"C:\Windows"))
+}
+
+#[test]
+fn 例外の2つはそのものだけ許可し_それ以外は拒否のまま() {
+    let p = prot_with_exceptions();
+    for s in [
+        r"C:\Windows\Prefetch",
+        r"c:\WINDOWS\prefetch",
+        r"C:\Windows\SoftwareDistribution",
+        r"\\?\C:\Windows\SOFTWAREDISTRIBUTION",
+        r"C:\Windows\Prefetch\",
+    ] {
+        assert!(check_pure(Path::new(s), &p).is_ok(), "許可されるべき: {s}");
+    }
+    for s in [
+        r"C:\Windows\SoftwareDistribution\Download",
+        r"C:\Windows\Prefetch\sub",
+        r"C:\Windows\Prefetch2",
+        r"C:\Windows\PrefetchX\a",
+        r"C:\Windows\SoftwareDistributionOld",
+        r"C:\Windows",
+        r"C:\Windows\System32",
+        r"C:\Windows\Temp",
+        r"C:\Windows\x\Prefetch",
+        r"C:\",
+    ] {
+        assert!(check_pure(Path::new(s), &p).is_err(), "拒否されるべき: {s}");
+    }
+    // 例外を足さない保護では、2つとも拒否のまま。
+    for s in [r"C:\Windows\Prefetch", r"C:\Windows\SoftwareDistribution"] {
+        assert!(check_pure(Path::new(s), &prot()).is_err(), "{s}");
+    }
+}
+
+#[test]
+fn 例外のフォルダーは_fixtureのwindowsで実際に消え_隣と配下は拒否される() {
+    let base = fixture("exempt");
+    let win = base.join("Windows");
+    let target = win.join("Prefetch");
+    fs::create_dir_all(target.join("sub")).unwrap();
+    fs::write(target.join("a.pf"), b"x").unwrap();
+    fs::create_dir_all(win.join("Prefetch2")).unwrap();
+    fs::write(win.join("Prefetch2").join("keep"), b"k").unwrap();
+    let ctx = Ctx {
+        uptime_ms: || 0,
+        exe_dir: base.join("exe"),
+        log_dir: base.join("logs"),
+        protected: Protected::new(std::slice::from_ref(&win), &[]).with_windows_exceptions(&win),
+    };
+    let cfg = base.join("config.toml");
+    // 隣のフォルダーと配下を混ぜると、そのものも消えず終了コード2。
+    for bad in [win.join("Prefetch2"), target.join("sub")] {
+        let text = format!(
+            "[[target]]\npath = '{}'\nmode = \"whole\"\n[[target]]\npath = '{}'\nmode = \"whole\"\n",
+            target.display(),
+            bad.display()
+        );
+        fs::write(&cfg, text).unwrap();
+        assert_eq!(run(&args(&cfg, false, true), &ctx), 2, "{}", bad.display());
+        assert!(target.join("a.pf").exists());
+        assert!(win.join("Prefetch2").join("keep").exists());
+    }
+    // そのものだけなら、whole で対象ごと消える。
+    let text = format!(
+        "[[target]]\npath = '{}'\nmode = \"whole\"\n",
+        target.display()
+    );
+    fs::write(&cfg, text).unwrap();
+    assert_eq!(run(&args(&cfg, false, true), &ctx), 0);
+    assert!(!target.exists());
+    assert!(win.join("Prefetch2").join("keep").exists());
+}
+
 fn junction(link: &Path, to: &Path) {
     let st = std::process::Command::new("cmd")
         .args(["/d", "/c", "mklink", "/J"])

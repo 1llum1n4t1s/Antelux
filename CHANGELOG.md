@@ -7,6 +7,8 @@
 
 ### Added
 
+- 保護の例外として、`C:\Windows\Prefetch` と `C:\Windows\SoftwareDistribution` の「そのもの」だけを対象にできるようにした（コードに固定。設定からは増やせない。配下・前方一致の別名・Windows フォルダーのほかの配下は拒否のまま）。アクセス権で開けない場合は、保護対象ではなく「開けません（アクセス拒否）」と表示する。
+
 - ログの各行に重大度（`INFO` / `WARN` / `ERROR`）を付け、失敗を `ERROR` で機械的に探せるようにした（消せなかった項目は想定内なので `WARN`）。引数の誤り（終了コード2）と panic の内容・場所も、ログへ `ERROR` で書く。
 
 - Windows の起動時に、設定したフォルダー（主に TEMP）を最速で消す CLI `antelux sweep` を追加（`--dry-run`・`--force`・`--config` に対応）。Prunlet を使わず直接削除し、件数・サイズは数えない。

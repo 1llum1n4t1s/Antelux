@@ -17,6 +17,8 @@ pub struct Protected {
     node: Vec<Norm>,
     /// 保護対象の起点を取得できなかった理由。あれば全対象を拒否する。
     deny_all: Option<String>,
+    /// 保護対象の配下でも、そのものだけは許可するフォルダー（完全一致）。
+    exempt: Vec<Norm>,
 }
 
 /// 検証後の対象の状態。
@@ -73,6 +75,7 @@ impl Protected {
             tree: Self::collect(tree),
             node: Self::collect(node),
             deny_all: None,
+            exempt: Vec::new(),
         }
     }
 
@@ -82,6 +85,7 @@ impl Protected {
             tree: Vec::new(),
             node: Vec::new(),
             deny_all: Some(reason),
+            exempt: Vec::new(),
         }
     }
 
@@ -109,9 +113,28 @@ impl Protected {
         if let Ok(rd) = fs::read_dir(&f.users) {
             node.extend(rd.flatten().map(|e| e.path()));
         }
-        Protected::new(&tree, &node)
+        let windows = tree[0].clone();
+        Protected::new(&tree, &node).with_windows_exceptions(&windows)
+    }
+
+    /// Windows フォルダー直下の `EXEMPT_UNDER_WINDOWS` の各フォルダー「そのもの」だけを許可する例外を足す。
+    /// 設定や環境変数では増やせない（定数の一覧だけ）。配下・ほかの配下・Windows フォルダー自身と祖先は拒否のまま。
+    pub fn with_windows_exceptions(mut self, windows: &Path) -> Protected {
+        let mut bases = Self::collect(&[windows.to_path_buf()]);
+        bases.dedup();
+        for base in bases {
+            for name in EXEMPT_UNDER_WINDOWS {
+                let mut n = base.clone();
+                n.push(name.to_string());
+                self.exempt.push(n);
+            }
+        }
+        self
     }
 }
+
+/// 本人の決定で、Windows フォルダー直下のうち「そのもの」だけ消せるフォルダー（小文字）。
+const EXEMPT_UNDER_WINDOWS: [&str; 2] = ["prefetch", "softwaredistribution"];
 
 /// 文字列だけで決まる検証。通ればパスの正規化形を返す。
 pub fn check_pure(path: &Path, prot: &Protected) -> Result<Norm, String> {
@@ -122,9 +145,12 @@ pub fn check_pure(path: &Path, prot: &Protected) -> Result<Norm, String> {
     if n.len() < 2 {
         return Err("ドライブのルートです".to_string());
     }
-    for t in &prot.tree {
-        if is_prefix(&n, t) || is_prefix(t, &n) {
-            return Err("保護されたフォルダーそのもの・祖先・配下です".to_string());
+    // 例外のフォルダー「そのもの」だけは、Windows フォルダー配下の拒否を免れる（完全一致のみ）。
+    if !prot.exempt.contains(&n) {
+        for t in &prot.tree {
+            if is_prefix(&n, t) || is_prefix(t, &n) {
+                return Err("保護されたフォルダーそのもの・祖先・配下です".to_string());
+            }
         }
     }
     for t in &prot.node {
