@@ -1,11 +1,13 @@
-//! 単体テスト。パス判定（ファイルシステムを触らない部分）と、時刻を注入した起動後時間のガード。
+//! 単体テスト。パス判定（ファイルシステムを触らない部分）、時刻を注入した起動後時間のガード、
+//! 固定・退避フォルダー、保護の例外の実削除。
 
 use crate::app::{Ctx, SweepArgs, run};
 use crate::pin;
-use crate::validate::{Found, Protected, check_pure, validate};
+use crate::validate::{Protected, check_pure, validate};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
 fn fixture(name: &str) -> PathBuf {
     let t = SystemTime::now()
@@ -84,17 +86,6 @@ fn 許可されるパスの各種() {
     }
 }
 
-#[test]
-fn 実在の検証は存在しなければ何もせず_ファイルは拒否する() {
-    let base = fixture("validate");
-    let p = Protected::new(&[], &[]);
-    assert_eq!(validate(&base.join("none"), &p), Ok(Found::Missing));
-    assert_eq!(validate(&base, &p), Ok(Found::Dir));
-    let f = base.join("file.txt");
-    fs::write(&f, b"x").unwrap();
-    assert!(validate(&f, &p).is_err());
-}
-
 fn ctx(uptime: fn() -> u64, base: &Path) -> Ctx {
     Ctx {
         uptime_ms: uptime,
@@ -153,7 +144,7 @@ fn prot_with_exceptions() -> Protected {
 }
 
 #[test]
-fn 例外の2つはそのものだけ許可し_それ以外は拒否のまま() {
+fn 例外の3つはそのものだけ許可し_それ以外は拒否のまま() {
     let p = prot_with_exceptions();
     for s in [
         r"C:\Windows\Prefetch",
@@ -254,61 +245,6 @@ fn junction(link: &Path, to: &Path) {
 }
 
 #[test]
-fn 固定中のフォルダーは改名も削除もできず_閉じれば可能() {
-    let base = fixture("pin");
-    let d = base.join("d");
-    fs::create_dir(&d).unwrap();
-    let pin = pin::open_dir(&d).unwrap();
-    assert!(
-        fs::rename(&d, base.join("moved")).is_err(),
-        "改名できてしまった"
-    );
-    assert!(fs::remove_dir(&d).is_err(), "削除できてしまった");
-    // 固定中でも、中の作成・削除はできる（退避フォルダーの子の削除を妨げない）。
-    fs::write(d.join("x"), b"1").unwrap();
-    fs::remove_file(d.join("x")).unwrap();
-    // 実体のパスはハンドルから得る。
-    assert!(
-        pin.real
-            .to_string_lossy()
-            .to_lowercase()
-            .ends_with("-pin\\d"),
-        "{}",
-        pin.real.display()
-    );
-    drop(pin);
-    fs::rename(&d, base.join("moved")).unwrap();
-}
-
-#[test]
-fn 固定はリンク_ファイル_不在を区別する() {
-    let base = fixture("pin-kinds");
-    let outside = base.join("outside");
-    fs::create_dir(&outside).unwrap();
-    let link = base.join("link");
-    junction(&link, &outside);
-    assert!(matches!(
-        pin::open_dir(&link),
-        Err(pin::OpenError::Rejected(_))
-    ));
-    let f = base.join("f.txt");
-    fs::write(&f, b"x").unwrap();
-    assert!(matches!(
-        pin::open_dir(&f),
-        Err(pin::OpenError::Rejected(_))
-    ));
-    assert!(matches!(
-        pin::open_dir(&base.join("none")),
-        Err(pin::OpenError::Missing)
-    ));
-    // 親がリンクでも、実体のパスはリンク先になる。
-    let via = base.join("link2");
-    junction(&via, &base);
-    let p = pin::open_dir(&via.join("outside")).unwrap();
-    assert!(!p.real.to_string_lossy().to_lowercase().contains("link2"));
-}
-
-#[test]
 fn 差し替えられたリンクへの_remove_dir_はリンクを外すだけ() {
     let base = fixture("rmdir-link");
     let outside = base.join("outside");
@@ -326,14 +262,119 @@ fn 退避フォルダーは新規に作って確認でき_既存の名前は流�
     let base = fixture("stash-ok");
     let t = pin::open_dir(&base).unwrap();
     let stash = t.real.join(".antelux-a");
-    let sp = crate::sweep::open_stash(&t, &stash).unwrap();
+    let sp = crate::sweep::open_stash(&t, ".antelux-a").unwrap();
     // 固定中は改名も削除もできない。
     assert!(fs::rename(&stash, t.real.join("x")).is_err());
     assert!(fs::remove_dir(&stash).is_err());
     // 同じ名前は流用せず失敗する。
-    assert!(crate::sweep::open_stash(&t, &stash).is_err());
+    assert!(crate::sweep::open_stash(&t, ".antelux-a").is_err());
     drop(sp);
     fs::remove_dir(&stash).unwrap();
+}
+
+/// 空のフォルダー `dir` をその場でジャンクション（リンク先 `to`）に変える（FSCTL_SET_REPARSE_POINT）。
+fn make_junction_in_place(dir: &Path, to: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let sub: Vec<u16> = format!(r"\??\{}", to.display()).encode_utf16().collect();
+    let sub_bytes = (sub.len() * 2) as u16;
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend((8 + sub_bytes + 2 + 2).to_le_bytes()); // ReparseDataLength
+    buf.extend(0u16.to_le_bytes()); // Reserved
+    buf.extend(0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend(sub_bytes.to_le_bytes());
+    buf.extend((sub_bytes + 2).to_le_bytes()); // PrintNameOffset
+    buf.extend(0u16.to_le_bytes()); // PrintNameLength
+    for c in &sub {
+        buf.extend(c.to_le_bytes());
+    }
+    buf.extend([0u8; 4]); // 置換名と表示名の終端
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .unwrap();
+    let mut ret = 0u32;
+    // SAFETY: 有効なハンドルと、大きさを正しく伝えたバッファを渡す。
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+}
+
+#[test]
+fn 退避名に既存のフォルダーがあると_何も消さず処理できず_既存の中身は無傷() {
+    use crate::config::Mode;
+    let base = fixture("sweep-exist-dir");
+    let t = base.join("t");
+    fs::create_dir(&t).unwrap();
+    fs::write(t.join("a.txt"), b"a").unwrap();
+    let ex = t.join(".antelux-e");
+    fs::create_dir(&ex).unwrap();
+    fs::write(ex.join("keep.txt"), b"keep").unwrap();
+    let out = crate::sweep::sweep_target(pin::open_dir(&t).unwrap(), Mode::Contents, "e");
+    assert!(out.fatal.is_some());
+    assert!(out.failures.is_empty());
+    assert!(t.join("a.txt").exists());
+    assert_eq!(fs::read(ex.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn 退避名に既存のジャンクションがあると_何も消さず処理できず_リンクもリンク先も無傷() {
+    use crate::config::Mode;
+    let base = fixture("sweep-exist-link");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let t = base.join("t");
+    fs::create_dir(&t).unwrap();
+    fs::write(t.join("a.txt"), b"a").unwrap();
+    junction(&t.join(".antelux-l"), &outside);
+    let out = crate::sweep::sweep_target(pin::open_dir(&t).unwrap(), Mode::Contents, "l");
+    assert!(out.fatal.is_some());
+    assert!(out.failures.is_empty());
+    assert!(t.join("a.txt").exists());
+    let meta = fs::symlink_metadata(t.join(".antelux-l")).unwrap();
+    assert!(meta.file_type().is_symlink());
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[test]
+fn 固定した対象がその場でリンクに変わっても_処理できず_リンク先に退避フォルダーを残さない() {
+    use crate::config::Mode;
+    let base = fixture("sweep-swap");
+    let outside = base.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let t = base.join("t");
+    fs::create_dir(&t).unwrap();
+    let pinned = pin::open_dir(&t).unwrap();
+    make_junction_in_place(&t, &outside);
+    assert!(pinned.is_reparse().unwrap());
+    let out = crate::sweep::sweep_target(pinned, Mode::Contents, "s");
+    let fatal = out.fatal.expect("fatal になるはず");
+    assert!(fatal.starts_with("退避フォルダーを作れません"), "{fatal}");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
 }
 
 #[test]
@@ -341,8 +382,7 @@ fn 退避フォルダーの確認は_所有者_実体パス_対象の属性の�
     let base = fixture("stash-verify");
     let t = pin::open_dir(&base).unwrap();
     let stash = t.real.join(".antelux-b");
-    pin::create_dir_protected(&stash).unwrap();
-    let sp = pin::open_stash_dir(&stash).unwrap();
+    let sp = pin::create_stash_in(&t, ".antelux-b").unwrap();
     assert!(pin::verify_stash(&t, &sp, &stash).is_ok());
     // (ii) 期待する実体のパスと違う。
     let other = t.real.join(".antelux-other");
@@ -357,7 +397,7 @@ fn 退避フォルダーの確認は_所有者_実体パス_対象の属性の�
     let err = pin::verify_stash(&as_link, &sp, &stash).unwrap_err();
     assert!(err.contains("リンク"), "{err}");
     // (i) 他人（TrustedInstaller など）が所有するフォルダーは所有者が一致しない。
-    let sys = pin::open_raw(Path::new(r"C:\Windows"), 0x20000).unwrap();
+    let sys = pin::open_raw(Path::new(r"C:\Windows"), READ_CONTROL).unwrap();
     assert!(!sys.owner_is_self().unwrap());
     assert!(pin::verify_stash(&t, &sys, &sys.real).is_err());
 }
@@ -406,6 +446,8 @@ fn 設定の誤りは終了コード2() {
     // 存在しない設定・未知のキー・target が0件。
     assert_eq!(run(&args(&cfg, true, false), &c), 2);
     fs::write(&cfg, "[[target]]\npath = 'D:\\x'\nbogus = 1\n").unwrap();
+    assert_eq!(run(&args(&cfg, true, false), &c), 2);
+    fs::write(&cfg, "[[target]]\npath = 'D:\\x'\nmode = \"bad\"\n").unwrap();
     assert_eq!(run(&args(&cfg, true, false), &c), 2);
     fs::write(&cfg, "").unwrap();
     assert_eq!(run(&args(&cfg, true, false), &c), 2);

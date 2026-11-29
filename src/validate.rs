@@ -1,5 +1,5 @@
 //! 対象パスの検証。削除の前に必ず通す。
-//! 文字列・パスだけで決まる部分（`check_pure`・`Protected`）はファイルシステムを触らない。
+//! `check_pure` は文字列だけで決まる。`Protected` の構築は、実体のパスの解決と列挙でファイルシステムを見る。
 
 use crate::pin::{self, OpenError, Pinned};
 use crate::sys;
@@ -112,11 +112,30 @@ impl Protected {
             Ok(f) => f,
             Err(e) => return Protected::denying(e),
         };
+        // 起点が正規化できないと保護から漏れるため、安全側として全対象を拒否する。
+        let origins = [
+            ("Windows フォルダー", &f.windows),
+            ("Program Files", &f.program_files),
+            ("Program Files (x86)", &f.program_files_x86),
+            ("ProgramData", &f.program_data),
+            ("Users フォルダー", &f.users),
+            ("実行ファイルのフォルダー", &exe_dir.to_path_buf()),
+        ];
+        for (name, p) in origins {
+            if let Err(e) = normalize(p) {
+                return Protected::denying(format!("{name}を正規化できません: {e}"));
+            }
+        }
+        let rd = match fs::read_dir(&f.users) {
+            Ok(rd) => rd,
+            Err(e) => {
+                return Protected::denying(format!("Users フォルダーを列挙できません: {e}"));
+            }
+        };
         let tree = vec![f.windows, f.program_files, f.program_files_x86];
         let mut node = vec![f.program_data, f.users.clone(), exe_dir.to_path_buf()];
-        if let Ok(rd) = fs::read_dir(&f.users) {
-            node.extend(rd.flatten().map(|e| e.path()));
-        }
+        // 列挙の途中で読めないエントリーは飛ばして続ける（壊れた1件で掃除全体を止めない。本人の決定）。
+        node.extend(rd.flatten().map(|e| e.path()));
         let windows = tree[0].clone();
         Protected::new(&tree, &node).with_windows_exceptions(&windows)
     }

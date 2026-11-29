@@ -6,13 +6,12 @@
 use crate::config::Mode;
 use crate::pin::{self, Pinned};
 use std::fs;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// 削除に使うスレッド数の上限。
 const MAX_THREADS: usize = 8;
 
@@ -27,15 +26,12 @@ pub struct Outcome {
 
 /// 項目を1つ消す。リンクならリンクだけを外し、中身には入らない。
 fn remove_item(path: &Path) -> std::io::Result<()> {
-    let md = fs::symlink_metadata(path)?;
-    let is_dir = md.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0;
-    if md.file_type().is_symlink() {
-        if is_dir {
-            fs::remove_dir(path)
-        } else {
-            fs::remove_file(path)
-        }
-    } else if is_dir {
+    // 標準ライブラリは名前代理の reparse point（ジャンクション・シンボリックリンク）を symlink とみなす。
+    // フォルダー型のリンクは remove_dir でリンクだけを外し、中身には入らない。
+    let ft = fs::symlink_metadata(path)?.file_type();
+    if ft.is_symlink_dir() {
+        fs::remove_dir(path)
+    } else if ft.is_dir() {
         // 標準ライブラリはリンクを辿らず、読み取り専用も無視して消す。
         fs::remove_dir_all(path)
     } else {
@@ -66,16 +62,22 @@ fn delete_all(items: &[PathBuf]) -> Vec<(PathBuf, String)> {
     failures.into_inner().unwrap()
 }
 
-/// 退避フォルダーを、保護された DACL で新規に作り、開いて固定して確かめる。
-/// 既存のものは流用しない。作れない・開けない・確認が通らないときは理由を返す
-/// （作成済みで確認を通らなかったものには触らない）。
-pub(crate) fn open_stash(target: &Pinned, stash: &Path) -> Result<Pinned, String> {
-    pin::create_dir_protected(stash).map_err(|e| format!("退避フォルダーを作れません: {e}"))?;
-    let sp =
-        pin::open_stash_dir(stash).map_err(|e| format!("退避フォルダーを開けません: {e:?}"))?;
-    pin::verify_stash(target, &sp, stash)
-        .map_err(|e| format!("退避フォルダーの確認に失敗: {e}"))?;
-    Ok(sp)
+/// 退避フォルダー `name`（区切りを含まない1要素）を、対象の直下に保護された DACL で新規に作って固定し、確かめる。
+/// 作成と開くは1回で、既存の同名は流用せず（開かず触らず）失敗する。作れないときは理由を返す。
+/// 作成後の確認が通らなかったときは、作ったハンドル経由で削除し（リンク先に空のフォルダーを残さない）、
+/// その削除の結果も理由に足す。
+pub(crate) fn open_stash(target: &Pinned, name: &str) -> Result<Pinned, String> {
+    let sp = pin::create_stash_in(target, name)
+        .map_err(|e| format!("退避フォルダーを作れません: {e}"))?;
+    let Err(why) = pin::verify_stash(target, &sp, &target.real.join(name)) else {
+        return Ok(sp);
+    };
+    Err(match sp.remove_empty() {
+        Ok(()) => format!("退避フォルダーの確認に失敗: {why}（作ったフォルダーは削除しました）"),
+        Err(e) => {
+            format!("退避フォルダーの確認に失敗: {why}（作ったフォルダーを削除できません: {e}）")
+        }
+    })
 }
 
 /// 中身だけ消す。`pin` は固定済みの対象。直下は一度だけ列挙し、列挙後に作られたものには触らない。
@@ -83,8 +85,9 @@ pub(crate) fn open_stash(target: &Pinned, stash: &Path) -> Result<Pinned, String
 fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
     let mut out = Outcome::default();
     let target = pin.real.as_path();
-    let stash = target.join(format!(".antelux-{tag}"));
-    let stash_pin = match open_stash(pin, &stash) {
+    let name = format!(".antelux-{tag}");
+    let stash = target.join(&name);
+    let stash_pin = match open_stash(pin, &name) {
         Ok(sp) => sp,
         Err(e) => {
             out.fatal = Some(e);
@@ -94,20 +97,24 @@ fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
     let entries = match fs::read_dir(target) {
         Ok(rd) => rd,
         Err(e) => {
+            // パスを辿り直さず、作ったハンドル経由で消す（POSIX 意味で、ハンドルを閉じた時点で名前が外れる）。
+            let removed = match stash_pin.remove_empty() {
+                Ok(()) => String::new(),
+                Err(re) => format!("（退避フォルダーを削除できません: {re}）"),
+            };
             drop(stash_pin);
-            let _ = fs::remove_dir(&stash);
-            out.fatal = Some(format!("直下を列挙できません: {e}"));
+            out.fatal = Some(format!("直下を列挙できません: {e}{removed}"));
             return out;
         }
     };
     let mut direct = Vec::new();
     for entry in entries {
         match entry {
-            Ok(e) if e.path() != stash => direct.push(e.path()),
-            Ok(_) => {}
+            Ok(e) => direct.push(e.path()),
             Err(e) => out.failures.push((target.to_path_buf(), e.to_string())),
         }
     }
+    direct.retain(|p| *p != stash);
     for p in &direct {
         let Some(name) = p.file_name() else { continue };
         if fs::rename(p, stash.join(name)).is_err() {
@@ -117,7 +124,7 @@ fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
             }
         }
     }
-    // 子を消し終えるまで固定を保ち、閉じてから退避フォルダー自体を消す。
+    // 子を消し終えるまで固定を保ち、最後にハンドル経由で退避フォルダー自体を消す（POSIX 意味で、ハンドルを閉じた時点で名前が外れる）。
     match fs::read_dir(&stash) {
         Ok(rd) => {
             let items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
@@ -125,10 +132,10 @@ fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
         }
         Err(e) => out.failures.push((stash.clone(), e.to_string())),
     }
-    drop(stash_pin);
-    if let Err(e) = fs::remove_dir(&stash) {
+    if let Err(e) = stash_pin.remove_empty() {
         out.failures.push((stash, e.to_string()));
     }
+    drop(stash_pin);
     out
 }
 

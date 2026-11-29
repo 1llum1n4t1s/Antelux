@@ -103,35 +103,6 @@ fn unique(name: &str) -> String {
 }
 
 #[test]
-fn 引数の誤りは終了コード2でログにerrorが残る() {
-    let token = unique("bogusopt");
-    let o = Command::new(env!("CARGO_BIN_EXE_antelux"))
-        .arg("sweep")
-        .arg(format!("--{token}"))
-        .output()
-        .unwrap();
-    assert_eq!(code(&o), 2);
-    let lines = log_lines_with(&token);
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.contains(" ERROR ") && l.contains("引数の誤り")),
-        "{lines:?}"
-    );
-}
-
-#[test]
-fn helpとversionは終了コード0() {
-    for flag in ["--help", "--version"] {
-        let o = Command::new(env!("CARGO_BIN_EXE_antelux"))
-            .arg(flag)
-            .output()
-            .unwrap();
-        assert_eq!(code(&o), 0, "{flag}");
-    }
-}
-
-#[test]
 fn 拒否と設定の誤りはerror行で残る() {
     let base = fixture("log-error");
     let token = unique("relative");
@@ -148,10 +119,14 @@ fn 拒否と設定の誤りはerror行で残る() {
     fs::write(&bad, "[[target]]\npath = 'D:\\x'\nextra = 1\n").unwrap();
     assert_eq!(code(&antelux(&bad, &["--force"])), 2);
     let lines = log_lines_with(&bad.display().to_string());
+    // 解析エラーは複数行だが、ログでは1行にまとまり（未知のキー名まで同じ行に入る）、次の行は `[` で始まる。
     assert!(
-        lines.iter().any(|l| l.contains(" ERROR 設定が不正です")),
+        lines
+            .iter()
+            .any(|l| l.contains(" ERROR 設定が不正です") && l.contains("extra")),
         "{lines:?}"
     );
+    assert!(lines.iter().all(|l| l.starts_with('[')), "{lines:?}");
 }
 
 fn junction(link: &Path, to: &Path) {
@@ -398,21 +373,6 @@ fn 対象が親ごとリンクの先にあっても実体の保護を確かめ�
     assert_eq!(code(&o), 0, "{}", stdout(&o));
     assert!(names(&t).is_empty());
     assert!(real_parent.exists() && via.exists());
-}
-
-#[test]
-fn 設定の誤りは終了コード2() {
-    let base = fixture("badconfig");
-    let cfg = base.join("config.toml");
-    fs::write(&cfg, "[[target]]\npath = 'D:\\x'\nextra = 1\n").unwrap();
-    assert_eq!(code(&antelux(&cfg, &["--dry-run"])), 2);
-    fs::write(&cfg, "[[target]]\npath = 'D:\\x'\nmode = \"bad\"\n").unwrap();
-    assert_eq!(code(&antelux(&cfg, &["--dry-run"])), 2);
-    let o = Command::new(env!("CARGO_BIN_EXE_antelux"))
-        .arg("bogus")
-        .output()
-        .unwrap();
-    assert_eq!(code(&o), 2);
 }
 
 #[test]

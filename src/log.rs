@@ -41,7 +41,7 @@ pub fn file_name(t: &[u16; 7]) -> String {
     format!("antelux-{:04}-{:02}-{:02}.log", t[0], t[1], t[2])
 }
 
-/// 実行ファイルと同じフォルダーの `logs`。
+/// 実行ファイルと同じフォルダーの `logs`。取れなければ空のパス（ログファイルは作らない）。
 pub fn default_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -116,6 +116,10 @@ impl Logger {
 }
 
 fn open_file(dir: &Path) -> Option<File> {
+    // 空のパス（実行ファイルの場所が取れなかった）だと作業フォルダー直下に作ってしまうため、開かない。
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
     let t = sys::local_time();
     fs::create_dir_all(dir).ok().and_then(|()| {
         OpenOptions::new()

@@ -3,33 +3,42 @@
 //! リンク先（例: System32）を消しかねない。そこで、フォルダーを「DELETE を共有しない」ハンドルで開いたまま持つ。
 //! 固定が止めるのは、そのフォルダー自体の改名と削除。空のフォルダーをその場でリンクに変える操作
 //! （FSCTL_SET_REPARSE_POINT）は止めないため、退避フォルダーは保護された DACL で作り、
-//! 開いた後に所有者・実体のパス・対象の属性を確かめる（`create_dir_protected`・`verify_stash`）。
+//! 開いた後に所有者・実体のパス・対象の属性を確かめる（`create_stash_in`・`verify_stash`）。作成と開くは、対象のハンドルを基点にした1回の `NtCreateFile` で行う。
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    NtCreateFile,
+};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
+    EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_OWNER,
+    TOKEN_QUERY, TokenOwner,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFinalPathNameByHandleW, READ_CONTROL, VOLUME_NAME_DOS,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileDispositionInfo, FileDispositionInfoEx, GetFinalPathNameByHandleW, READ_CONTROL,
+    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// 退避フォルダーの DACL。継承なし・保護あり。SYSTEM・Administrators・所有者にだけ全権を与える。
 const STASH_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
@@ -49,7 +58,7 @@ pub enum OpenError {
     Missing,
     /// リンク・フォルダー以外・開けないなど、使ってはいけない。
     Rejected(String),
-    /// アクセス権が無くて開けない（`open_raw` だけが返す。`open_dir`・`open_stash_dir` が `Rejected` に直す）。
+    /// アクセス権が無くて開けない（`open_raw` だけが返す。`open_dir` が `Rejected` に直す）。
     Denied(String),
 }
 
@@ -164,22 +173,30 @@ pub fn open_dir(path: &Path) -> Result<Pinned, OpenError> {
     require_plain_dir(p)
 }
 
-/// 退避フォルダーを開いて固定する（所有者を確かめるため `READ_CONTROL` 付き）。
-pub fn open_stash_dir(path: &Path) -> Result<Pinned, OpenError> {
-    let p = open_raw(path, READ_CONTROL).map_err(|e| match e {
-        OpenError::Denied(m) => OpenError::Rejected(format!("開けません（アクセス拒否）: {m}")),
-        other => other,
-    })?;
-    require_plain_dir(p)
-}
-
-/// 保護された DACL（`STASH_SDDL`）で新規にフォルダーを作る。既存なら失敗する。
-pub fn create_dir_protected(path: &Path) -> io::Result<()> {
+/// 固定した `target` の直下に、名前1要素 `name` のフォルダーを、保護された DACL（`STASH_SDDL`）で
+/// 新規に作り、作ったハンドルをそのまま固定として返す（作成と開くが1回。パスで開き直さない）。
+/// 既存の同名（フォルダー・リンク・ファイル）があれば失敗し、既存のものは開かず触らない。
+/// 所有者の確認（`READ_CONTROL`）と、確認が通らなかったときの削除（`DELETE`）のためのアクセス権を持つ。
+/// `real` は作ったハンドルから得る。
+pub fn create_stash_in(target: &Pinned, name: &str) -> io::Result<Pinned> {
+    if name.is_empty() || name.contains(['\\', '/', ':', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "名前は区切りを含まない1要素にしてください",
+        ));
+    }
+    let mut wname: Vec<u16> = name.encode_utf16().collect();
+    let bytes = u16::try_from(wname.len() * 2)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "名前が長すぎます"))?;
+    let us = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wname.as_mut_ptr(),
+    };
     let sddl: Vec<u16> = STASH_SDDL.encode_utf16().chain(Some(0)).collect();
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     // SAFETY: 終端付きの UTF-16 を渡す。確保された記述子は作成後に LocalFree で解放する。
-    unsafe {
+    let status = unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
             SDDL_REVISION_1,
@@ -189,15 +206,114 @@ pub fn create_dir_protected(path: &Path) -> io::Result<()> {
         {
             return Err(io::Error::last_os_error());
         }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: target.handle.as_raw_handle(),
+            ObjectName: &us,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: sd.cast(),
+            SecurityQualityOfService: std::ptr::null(),
         };
-        let ok = CreateDirectoryW(wide.as_ptr(), &sa);
-        let err = io::Error::last_os_error();
+        let mut h: HANDLE = std::ptr::null_mut();
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let st = NtCreateFile(
+            &mut h,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | DELETE,
+            &oa,
+            &mut iosb,
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        );
         LocalFree(sd);
-        if ok == 0 { Err(err) } else { Ok(()) }
+        (st, h)
+    };
+    let (st, h) = status;
+    // 今のフラグでは、成功は STATUS_SUCCESS だけ。それ以外は失敗として扱う。
+    // 念のため、ハンドルが返っていたら（作成済みなら削除指定してから）閉じる。
+    if st != 0 {
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            // SAFETY: NtCreateFile が返した、自分だけが持つハンドル。
+            let file = unsafe { File::from_raw_handle(h) };
+            let _ = mark_delete(&file);
+        }
+        // SAFETY: 引数は NTSTATUS。
+        let code = unsafe { RtlNtStatusToDosError(st) };
+        return Err(io::Error::other(format!(
+            "NtCreateFile が失敗しました（NTSTATUS 0x{st:08X}）: {}",
+            io::Error::from_raw_os_error(code as i32)
+        )));
+    }
+    // SAFETY: NtCreateFile が返した、自分だけが持つ有効なハンドル。
+    let file = unsafe { File::from_raw_handle(h) };
+    match final_path(&file) {
+        Ok(real) => Ok(Pinned { handle: file, real }),
+        Err(e) => {
+            // 作ったフォルダーを対象の中に残さない。
+            let removed = match mark_delete(&file) {
+                Ok(()) => String::new(),
+                Err(re) => format!("（作ったフォルダーを削除できません: {re}）"),
+            };
+            Err(io::Error::new(
+                e.kind(),
+                format!("実体のパスを取得できません: {e}{removed}"),
+            ))
+        }
+    }
+}
+
+/// ハンドルが指すフォルダーを、パスを辿り直さずに削除する指定にする。空のときだけ消え、中身があれば失敗する。
+/// POSIX 意味（指定したハンドルを閉じた時点で、他プロセスが開いていても名前を外す）で指定し、
+/// 非対応（ERROR_INVALID_PARAMETER・ERROR_NOT_SUPPORTED・ERROR_INVALID_FUNCTION）のときだけ従来型（最後のハンドルを閉じるまで残る）に戻す。
+fn mark_delete(file: &File) -> io::Result<()> {
+    let ex = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: 有効なハンドルと、大きさを正しく伝えた構造体を渡す。
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&raw const ex).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error().map(|c| c as u32),
+        Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+    ) {
+        return Err(err);
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: 同上。
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl Pinned {
+    /// このハンドルが指すフォルダーを、パスを辿り直さずにハンドル経由で削除する
+    /// （`DELETE` 付きで開いたものだけ。空のときだけ消え、中身があれば失敗する。`mark_delete` 参照）。
+    pub fn remove_empty(&self) -> io::Result<()> {
+        mark_delete(&self.handle)
     }
 }
 
