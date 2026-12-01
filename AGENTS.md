@@ -16,4 +16,4 @@ Windows の起動時に、設定したフォルダー（主に TEMP）を最速�
 - 窓を出さない。`#![windows_subsystem = "windows"]`を保つ。
 - Cargo target・TEMP/TMP・fixtureはリポジトリ外の絶対パスへ置く。ビルドは`CARGO_TARGET_DIR=%TEMP%\antelux-build\target`（展開した絶対パス）を指定する。TEMP/TMPは上書き・未設定にしない。リポジトリ直下に`target`を作らない。
 - テストの疑似データは`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`に作る。溜まったら`%TEMP%\antelux-tests`をPrunlet CLIで`delete --recursive`する（開発者の手作業で、Antelux本体は呼ばない）。
-- コードコメントは日本語。cccc（`cccc <パス>`の`cognitive`）が5以下で正規表現のない関数にはテストを書かない。
+- コードコメントは日本語。テストを書くかどうかは `refactor-tests` スキルの cccc 基準（同スキルの `scripts/cccc-table.ts` の `low` 列）に従う。
