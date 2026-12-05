@@ -15,6 +15,7 @@ mod config;
 mod console;
 mod log;
 mod pin;
+mod privileged;
 mod sweep;
 mod sys;
 mod validate;

@@ -26,6 +26,17 @@ pub struct Outcome {
 
 /// 項目を1つ消す。リンクならリンクだけを外し、中身には入らない。
 fn remove_item(path: &Path) -> std::io::Result<()> {
+    // アクセス拒否のときだけ、バックアップ・復元特権を有効にして消し直す（`privileged`）。
+    match remove_item_plain(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            crate::privileged::remove_after_denied(path, e)
+        }
+        other => other,
+    }
+}
+
+/// 通常の権限での削除（`remove_item` の本体）。
+fn remove_item_plain(path: &Path) -> std::io::Result<()> {
     // 標準ライブラリは名前代理の reparse point（ジャンクション・シンボリックリンク）を symlink とみなす。
     // フォルダー型のリンクは remove_dir でリンクだけを外し、中身には入らない。
     let ft = fs::symlink_metadata(path)?.file_type();

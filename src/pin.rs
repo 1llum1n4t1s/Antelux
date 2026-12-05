@@ -269,7 +269,7 @@ pub fn create_stash_in(target: &Pinned, name: &str) -> io::Result<Pinned> {
 /// ハンドルが指すフォルダーを、パスを辿り直さずに削除する指定にする。空のときだけ消え、中身があれば失敗する。
 /// POSIX 意味（指定したハンドルを閉じた時点で、他プロセスが開いていても名前を外す）で指定し、
 /// 非対応（ERROR_INVALID_PARAMETER・ERROR_NOT_SUPPORTED・ERROR_INVALID_FUNCTION）のときだけ従来型（最後のハンドルを閉じるまで残る）に戻す。
-fn mark_delete(file: &File) -> io::Result<()> {
+pub(crate) fn mark_delete(file: &File) -> io::Result<()> {
     let ex = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };

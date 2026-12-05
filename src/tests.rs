@@ -452,3 +452,23 @@ fn 設定の誤りは終了コード2() {
     fs::write(&cfg, "").unwrap();
     assert_eq!(run(&args(&cfg, true, false), &c), 2);
 }
+
+#[test]
+fn 特権削除は読み取り専用を含む木を消し_リンク先には入らない() {
+    let base = fixture("priv-tree");
+    let outside = base.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let root = base.join("root");
+    fs::create_dir_all(root.join("a").join("b")).unwrap();
+    let ro = root.join("a").join("b").join("ro.txt");
+    fs::write(&ro, b"x").unwrap();
+    let mut perm = fs::metadata(&ro).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&ro, perm).unwrap();
+    junction(&root.join("a").join("link"), &outside);
+    crate::privileged::remove_tree(&root).unwrap();
+    assert!(!root.exists());
+    assert!(outside.join("keep.txt").exists());
+    let _ = fs::remove_dir_all(&base);
+}
