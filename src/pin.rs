@@ -292,7 +292,7 @@ pub(crate) fn mark_delete(file: &File) -> io::Result<()> {
     ) {
         return Err(err);
     }
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: 同上。
     let ok = unsafe {
         SetFileInformationByHandle(
