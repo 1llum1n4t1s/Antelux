@@ -241,6 +241,95 @@ fn 開いたままのファイルがあっても残りは消えて終了コー�
 }
 
 #[test]
+fn フォルダーの奥に使用中のものがあっても_それ以外は消える() {
+    let base = fixture("locked-deep");
+    let outside = base.join("outside");
+    put(&outside.join("keep.txt"), b"keep");
+    let t = make_target(&base);
+    let busy = t.join("busy");
+    for n in ["a.txt", "m-locked.txt", "z.txt"] {
+        put(&busy.join(n), b"x");
+        put(&busy.join("m-sub").join(n), b"x");
+    }
+    junction(&busy.join("link"), &outside);
+    // 共有なしで開いたファイルを2階層に置く。名前の並びの前後どちらの兄弟も消えること。
+    let _held: Vec<File> = [
+        busy.join("m-locked.txt"),
+        busy.join("m-sub").join("m-locked.txt"),
+    ]
+    .iter()
+    .map(|p| OpenOptions::new().read(true).share_mode(0).open(p).unwrap())
+    .collect();
+    // DELETE 付き・削除を共有して開かれているもの（削除予約の一時ファイルなど）は、使用中でも消せる。
+    put(&busy.join("n-shared").join("in.txt"), b"x");
+    put(&busy.join("n-shared.txt"), b"x");
+    let _shared: Vec<File> = [busy.join("n-shared"), busy.join("n-shared.txt")]
+        .iter()
+        .map(|p| {
+            OpenOptions::new()
+                .access_mode(0x0001_0000)
+                .share_mode(7)
+                .custom_flags(0x0200_0000)
+                .open(p)
+                .unwrap()
+        })
+        .collect();
+    let cfg = write_config(&base, &[(&t, "contents")]);
+    let o = antelux(&cfg, &["--force"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    assert_eq!(names(&t), ["busy"]);
+    assert_eq!(names(&busy), ["m-locked.txt", "m-sub"]);
+    assert_eq!(names(&busy.join("m-sub")), ["m-locked.txt"]);
+    assert!(stdout(&o).contains("消せなかった項目 1"), "{}", stdout(&o));
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn 作業フォルダーとして使われているフォルダーも_中身は消える() {
+    let base = fixture("cwd");
+    let t = make_target(&base);
+    let busy = t.join("busy");
+    let cwd = busy.join("cwd");
+    put(&cwd.join("a.txt"), b"x");
+    put(&cwd.join("sub").join("b.txt"), b"x");
+    put(&busy.join("a.txt"), b"x");
+    put(&busy.join("z.txt"), b"x");
+    // DELETE を共有しないで開いたフォルダー（プロセスの作業フォルダーと同じ）は、それ自体は消せない。
+    let _held = OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .custom_flags(0x0200_0000)
+        .open(&cwd)
+        .unwrap();
+    // 先に別の使用中のファイルで失敗しても、その先のフォルダーまで進むこと。
+    put(&busy.join("b-locked.txt"), b"x");
+    let _file = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(busy.join("b-locked.txt"))
+        .unwrap();
+    let cfg = write_config(&base, &[(&t, "contents")]);
+    let o = antelux(&cfg, &["--force"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    assert_eq!(names(&t), ["busy"]);
+    assert_eq!(names(&busy), ["b-locked.txt", "cwd"]);
+    assert!(names(&cwd).is_empty(), "残り: {:?}", names(&cwd));
+}
+
+#[test]
+fn wholeは読み取り専用の属性が付いた対象も消す() {
+    let base = fixture("whole-readonly");
+    let t = make_target(&base);
+    let mut perm = fs::metadata(&t).unwrap().permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&t, perm).unwrap();
+    let cfg = write_config(&base, &[(&t, "whole")]);
+    let o = antelux(&cfg, &["--force"]);
+    assert_eq!(code(&o), 0, "{}", stdout(&o));
+    assert!(!t.exists(), "{}", stdout(&o));
+}
+
+#[test]
 fn dry_runは何も変えず検証結果とモードを出す() {
     let base = fixture("dry");
     let t = make_target(&base);

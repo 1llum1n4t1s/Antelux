@@ -245,31 +245,27 @@ fn junction(link: &Path, to: &Path) {
 }
 
 #[test]
-fn 差し替えられたリンクへの_remove_dir_はリンクを外すだけ() {
-    let base = fixture("rmdir-link");
-    let outside = base.join("outside");
-    fs::create_dir(&outside).unwrap();
-    fs::write(outside.join("keep.txt"), b"keep").unwrap();
-    let link = base.join("t");
-    junction(&link, &outside);
-    fs::remove_dir(&link).unwrap();
-    assert!(!link.exists());
-    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
-}
-
-#[test]
 fn 退避フォルダーは新規に作って確認でき_既存の名前は流用しない() {
     let base = fixture("stash-ok");
-    let t = pin::open_dir(&base).unwrap();
+    let top = base.join("top");
+    let dir = top.join("mid").join("t");
+    fs::create_dir_all(&dir).unwrap();
+    let t = pin::open_dir(&dir).unwrap();
+    // 対象だけを固定しているとき（退避フォルダーを作る前）も、祖先は改名できない。
+    assert!(fs::rename(&top, base.join("moved")).is_err());
     let stash = t.real.join(".antelux-a");
     let sp = crate::sweep::open_stash(&t, ".antelux-a").unwrap();
-    // 固定中は改名も削除もできない。
+    // 固定中は改名も削除もできない。祖先の改名（パスごとの差し替え）もできない。
     assert!(fs::rename(&stash, t.real.join("x")).is_err());
+    assert!(fs::rename(&top, base.join("moved")).is_err());
     assert!(fs::remove_dir(&stash).is_err());
     // 同じ名前は流用せず失敗する。
     assert!(crate::sweep::open_stash(&t, ".antelux-a").is_err());
     drop(sp);
     fs::remove_dir(&stash).unwrap();
+    // 固定を解けば改名できる（上の失敗が固定によるものだと確かめる）。
+    drop(t);
+    fs::rename(&top, base.join("moved")).unwrap();
 }
 
 /// 空のフォルダー `dir` をその場でジャンクション（リンク先 `to`）に変える（FSCTL_SET_REPARSE_POINT）。

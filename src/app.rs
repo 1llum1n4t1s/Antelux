@@ -102,7 +102,8 @@ fn boot_guard_rejects(args: &SweepArgs, ctx: &Ctx, log: &mut Logger) -> bool {
     if up > BOOT_WINDOW_MS && !args.force {
         log.error(&format!(
             "起動後 {} 秒が上限 {} 秒を超えているため拒否します（--force で無視）",
-            up / 1000,
+            // 超えた直後に「600 秒が上限 600 秒を超えている」とならないよう切り上げる。
+            up.div_ceil(1000),
             BOOT_WINDOW_MS / 1000
         ));
         return true;

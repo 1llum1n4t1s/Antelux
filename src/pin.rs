@@ -81,6 +81,11 @@ pub(crate) fn open_raw(path: &Path, extra: u32) -> Result<Pinned, OpenError> {
 }
 
 impl Pinned {
+    /// 固定用のハンドル。
+    pub(crate) fn file(&self) -> &File {
+        &self.handle
+    }
+
     /// ハンドルが今も reparse point（リンク）か。
     pub fn is_reparse(&self) -> io::Result<bool> {
         let attrs = self.handle.metadata()?.file_attributes();

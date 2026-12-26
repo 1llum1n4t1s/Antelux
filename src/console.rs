@@ -15,12 +15,14 @@ fn is_unset(h: *mut c_void) -> bool {
     h.is_null() || h == INVALID_HANDLE_VALUE
 }
 
-/// 標準出力が未接続（リダイレクトもされていない）なら、親のコンソールへつなぐ。
+/// 標準出力・標準エラーのうち未接続（リダイレクトもされていない）のものを、親のコンソールへつなぐ。
+/// リダイレクト済みのものは、もう片方をつなぐときも行き先を変えない。
 pub fn attach_parent_console() {
     // SAFETY: Win32 のコンソール API を、有効な引数で呼ぶだけ。
     unsafe {
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
-        if !is_unset(out) {
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        if !is_unset(out) && !is_unset(err) {
             return;
         }
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
@@ -37,8 +39,8 @@ pub fn attach_parent_console() {
             std::ptr::null_mut(),
         );
         if con != INVALID_HANDLE_VALUE {
-            SetStdHandle(STD_OUTPUT_HANDLE, con);
-            SetStdHandle(STD_ERROR_HANDLE, con);
+            SetStdHandle(STD_OUTPUT_HANDLE, if is_unset(out) { con } else { out });
+            SetStdHandle(STD_ERROR_HANDLE, if is_unset(err) { con } else { err });
         }
     }
 }

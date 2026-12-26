@@ -26,13 +26,9 @@ pub struct Outcome {
 
 /// 項目を1つ消す。リンクならリンクだけを外し、中身には入らない。
 fn remove_item(path: &Path) -> std::io::Result<()> {
-    // アクセス拒否のときだけ、バックアップ・復元特権を有効にして消し直す（`privileged`）。
-    match remove_item_plain(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            crate::privileged::remove_after_denied(path, e)
-        }
-        other => other,
-    }
+    // 標準ライブラリの削除は最初の失敗で止まるので、消せるものを消し切るために、失敗したらたどり直す
+    // （`privileged`。特権を有効にするのはアクセス拒否のときだけ）。
+    remove_item_plain(path).or_else(|e| crate::privileged::remove_after_failure(path, e))
 }
 
 /// 通常の権限での削除（`remove_item` の本体）。
@@ -126,23 +122,19 @@ fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
         }
     }
     direct.retain(|p| *p != stash);
+    let mut moved = Vec::with_capacity(direct.len());
     for p in &direct {
         let Some(name) = p.file_name() else { continue };
-        if fs::rename(p, stash.join(name)).is_err() {
+        let to = stash.join(name);
+        if fs::rename(p, &to).is_ok() {
+            moved.push(to);
+        } else if let Err(e) = remove_item(p) {
             // 退避できない項目はその場で消し、それも失敗したら記録して飛ばす。
-            if let Err(e) = remove_item(p) {
-                out.failures.push((p.clone(), e.to_string()));
-            }
+            out.failures.push((p.clone(), e.to_string()));
         }
     }
     // 子を消し終えるまで固定を保ち、最後にハンドル経由で退避フォルダー自体を消す（POSIX 意味で、ハンドルを閉じた時点で名前が外れる）。
-    match fs::read_dir(&stash) {
-        Ok(rd) => {
-            let items: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            out.failures.extend(delete_all(&items));
-        }
-        Err(e) => out.failures.push((stash.clone(), e.to_string())),
-    }
+    out.failures.extend(delete_all(&moved));
     if let Err(e) = stash_pin.remove_empty() {
         out.failures.push((stash, e.to_string()));
     }
@@ -152,17 +144,14 @@ fn sweep_contents(pin: &Pinned, tag: &str) -> Outcome {
 
 /// 検証済みの対象を消す。`tag` は退避フォルダー名に使う `<pid>-<起動後ミリ秒>`。
 /// `pin` を持っている間は対象を改名・削除できない。列挙・作成は固定時に得た実体のパスで行う。
-/// `Whole` は中身を消した後、ハンドルを閉じて対象自体を `remove_dir` する
-/// （この時点でリンクに差し替わっていても、`remove_dir` はリンクを外すだけで中には入らない）。
+/// `Whole` は中身を消した後、固定していたフォルダー自体を、パスで開き直さずに外す。
 pub fn sweep_target(pin: Pinned, mode: Mode, tag: &str) -> Outcome {
-    let real = pin.real.clone();
     let mut out = sweep_contents(&pin, tag);
-    drop(pin);
-    if mode == Mode::Whole
-        && out.fatal.is_none()
-        && let Err(e) = fs::remove_dir(&real)
-    {
-        out.failures.push((real, e.to_string()));
+    if mode == Mode::Whole && out.fatal.is_none() {
+        let real = pin.real.clone();
+        if let Err(e) = crate::privileged::remove_pinned(pin) {
+            out.failures.push((real, e.to_string()));
+        }
     }
     out
 }

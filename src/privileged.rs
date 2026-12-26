@@ -1,14 +1,15 @@
-//! アクセス拒否になった項目だけの、バックアップ・復元特権を使った削除。
+//! 通常の削除が失敗した項目の、たどり直しての削除。兄弟の失敗では止めず、消せるものを消し切る。
+//! 特権を使うのは、アクセス拒否になった項目だけ。
 //! 一般ユーザー（例: サンドボックス）が、SYSTEM・Administrators を含まない DACL で作った項目は、
 //! SYSTEM でも通常の権限では開けず消せない。SYSTEM のトークンが持つ `SeBackupPrivilege`・`SeRestorePrivilege`
 //! を、削除の間だけ有効にして（終わったら元に戻す）、バックアップ意図で開いて消す。
-//! 呼ぶのは、全対象の検証と起動後のガードを通った後の削除で、通常の削除が os error 5 になった項目だけ。
-//! 子は、保持している親のハンドル基点の相対オープン（名前1要素・共有に DELETE を含めない）で開く。
+//! 呼ぶのは、全対象の検証と起動後のガードを通った後の削除だけ。
+//! 子は、保持している親のハンドル基点の相対オープン（名前1要素・共有に DELETE を含めるのは、含めないと開けないときだけ）で開く。
 //! パスを辿り直さないので、途中のフォルダーをジャンクションへ差し替えられても、リンクの先には入らない。
 //! リンクは辿らず、リンク自身だけを外す。最上位の項目だけは、固定済みの親（退避フォルダー・対象）の
 //! 直下のパスで開く（親は DELETE を共有しない固定ハンドルがあり、改名・差し替えができない）。
 
-use crate::pin::mark_delete;
+use crate::pin::{Pinned, mark_delete};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -23,8 +24,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SHARING_VIOLATION, HANDLE, LUID,
+    OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
@@ -42,15 +43,14 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// 項目を開くアクセス権（読み取りは含めない）。DELETE は共有に含めない。
+/// 項目を開くアクセス権（読み取りは含めない）。
 const ACCESS: u32 = DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE;
 /// 実フォルダーの列挙用に開き直すときのアクセス権。
 const LIST_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-
-/// 子を `ACCESS` で開く。
-fn open_rel(parent: &File, name: &[u16]) -> io::Result<File> {
-    open_rel_access(parent, name, ACCESS)
-}
+/// 通常の共有。DELETE を含めない（開いている間の改名・削除を止める）。
+const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+/// DELETE も共有する。DELETE 付きで開いている相手（削除予約された一時ファイルなど）や自分のハンドルと両立させる。
+const SHARE_ALL: u32 = SHARE | FILE_SHARE_DELETE;
 
 /// 特権の有効化の状態（複数スレッドから使うため、使用中の数で数える）。
 struct PrivState {
@@ -175,17 +175,32 @@ fn acquire() -> Option<PrivGuard> {
     Some(PrivGuard)
 }
 
-/// 通常の削除がアクセス拒否だった `path` を、特権を有効にして消す。
-/// 特権が無い（有効にできない）ときは `orig` をそのまま返す。失敗時は、元のエラーも文面に残す。
-pub fn remove_after_denied(path: &Path, orig: io::Error) -> io::Result<()> {
-    let Some(_guard) = acquire() else {
-        return Err(orig);
-    };
-    remove_tree(path).map_err(|e| io::Error::new(e.kind(), format!("{e}（通常の削除: {orig}）")))
+/// 通常の削除が `orig` で失敗した `path` を、たどり直して消す。
+/// まず今の権限で消せるものを消し、アクセス拒否のものがあるときだけ特権を有効にして消し直す。
+/// 失敗時は、元のエラーも文面に残す。
+pub fn remove_after_failure(path: &Path, orig: io::Error) -> io::Result<()> {
+    let mut denied = is_denied(&orig);
+    let mut res = Ok(());
+    if !denied {
+        res = remove_tree(path);
+        denied = res.as_ref().is_err_and(is_denied);
+    }
+    if denied {
+        // 特権を有効にできなくても、兄弟を消し切るために1回はたどる。
+        let guard = acquire();
+        if guard.is_some() || res.is_ok() {
+            res = remove_tree(path);
+        }
+    }
+    res.map_err(|e| io::Error::new(e.kind(), format!("{e}（通常の削除: {orig}）")))
+}
+
+fn is_denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// 親のハンドル基点で、名前1要素 `name`（空なら親自身）を開く。リンクは辿らず、リンク自身を開く。
-fn open_rel_access(parent: &File, name: &[u16], access: u32) -> io::Result<File> {
+fn open_rel(parent: &File, name: &[u16], access: u32, share: u32) -> io::Result<File> {
     let bytes = u16::try_from(name.len() * 2)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "名前が長すぎます"))?;
     let mut buf = name.to_vec();
@@ -213,13 +228,7 @@ fn open_rel_access(parent: &File, name: &[u16], access: u32) -> io::Result<File>
             &mut iosb,
             std::ptr::null(),
             0,
-            // 列挙用の開き直し（空名）は、自分の DELETE 付きハンドルと両立させるため DELETE も共有する。
-            // 子の取得は DELETE を共有しない。
-            if name.is_empty() {
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
-            } else {
-                FILE_SHARE_READ | FILE_SHARE_WRITE
-            },
+            share,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null(),
@@ -336,14 +345,50 @@ fn set_attrs(file: &File, attrs: u32) -> io::Result<()> {
     }
 }
 
-/// `path` を、中身ごと（リンクは辿らず）バックアップ意図で開いて消す。
-pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
-    let file = OpenOptions::new()
-        .access_mode(ACCESS)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+/// `path` を、リンクは辿らずバックアップ意図で開く。
+fn open_path(path: &Path, access: u32, share: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    remove_handle(file)
+        .open(path)
+}
+
+/// `path` を、中身ごと（リンクは辿らず）バックアップ意図で開いて消す。既に無ければ成功とする。
+pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    match enter_with(|access, share| open_path(path, access, share)) {
+        Ok(root) => remove_frames(root),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 固定している空のフォルダー自体を消す。中身のあるフォルダーは失敗する。既に無ければ成功とする。
+/// 固定を解かないと DELETE 付きで開けないが、パスで開き直すと別のものへ差し替えられる余地がある。そこで、
+/// 固定を解く前に同じフォルダーを指す属性だけのハンドルを得て、それを基点に開き直す。
+pub(crate) fn remove_pinned(pin: Pinned) -> io::Result<()> {
+    let same = open_rel(
+        pin.file(),
+        &[],
+        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        SHARE_ALL,
+    )?;
+    let real = pin.real.clone();
+    drop(pin);
+    let plain = open_rel(&same, &[], DELETE | SYNCHRONIZE, SHARE_ALL).and_then(|f| mark_delete(&f));
+    let res = match plain {
+        // 読み取り専用の属性や ACL で拒否されたときは、属性を無視し、有効にできれば特権も使って消し直す。
+        Err(e) if is_denied(&e) => {
+            let _guard = acquire();
+            open_rel(&same, &[], ACCESS, SHARE_ALL)
+                .and_then(|f| dispose(&f, f.metadata()?.file_attributes()))
+        }
+        plain => plain,
+    };
+    // 固定を解いた後に、ほかのプロセスが消していた場合。
+    let gone =
+        || std::fs::symlink_metadata(&real).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    res.or_else(|e| if gone() { Ok(()) } else { Err(e) })
 }
 
 /// 木の深さの上限。超えたら、その枝は失敗として扱う（再帰せず、スタックを使い切らない）。
@@ -366,7 +411,7 @@ fn enter(file: File) -> io::Result<Frame> {
     let is_real_dir =
         attrs & FILE_ATTRIBUTE_DIRECTORY != 0 && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0;
     let names = if is_real_dir {
-        let lister = open_rel_access(&file, &[], LIST_ACCESS)?;
+        let lister = open_rel(&file, &[], LIST_ACCESS, SHARE_ALL)?;
         list_names(&lister)?
     } else {
         Vec::new()
@@ -379,16 +424,42 @@ fn enter(file: File) -> io::Result<Frame> {
     })
 }
 
-/// 子のエラーを、名前つきで記録する（最初の1件だけ）。
-fn note(slot: &mut Option<io::Error>, name: &[u16], e: io::Error) {
-    let n = std::ffi::OsString::from_wide(name);
-    slot.get_or_insert_with(|| io::Error::new(e.kind(), format!("{}: {e}", n.to_string_lossy())));
+/// 開いて枠にする。相手が DELETE 付きで開いていれば、こちらも DELETE を共有して開く。
+/// DELETE を共有しない相手（作業フォルダーにしているプロセスなど）が使っていて消せない実フォルダーは、
+/// 中身だけでも消せるように列挙用に開き、そのエラーを枠に持たせる。
+fn enter_with(open: impl Fn(u32, u32) -> io::Result<File>) -> io::Result<Frame> {
+    let in_use = |e: &io::Error| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32);
+    let opened = match open(ACCESS, SHARE) {
+        Err(e) if in_use(&e) => open(ACCESS, SHARE_ALL),
+        opened => opened,
+    };
+    match opened {
+        Err(e) if in_use(&e) => match open(LIST_ACCESS, SHARE_ALL).and_then(enter) {
+            Ok(frame) => Ok(Frame {
+                err: Some(e),
+                ..frame
+            }),
+            Err(_) => Err(e),
+        },
+        opened => opened.and_then(enter),
+    }
 }
 
-/// 開いた項目を消す。フォルダーなら、保持した親のハンドル基点で子を先に消す。
+/// 子のエラーを、名前つきで記録する（最初の1件だけ。アクセス拒否は、特権での消し直しの判断に使うので優先する）。
+fn note(slot: &mut Option<io::Error>, name: &[u16], e: io::Error) {
+    if slot.as_ref().is_none_or(|s| is_denied(&e) && !is_denied(s)) {
+        let n = std::ffi::OsString::from_wide(name);
+        *slot = Some(io::Error::new(
+            e.kind(),
+            format!("{}: {e}", n.to_string_lossy()),
+        ));
+    }
+}
+
+/// 枠にした項目を消す。フォルダーなら、保持した親のハンドル基点で子を先に消す。
 /// 明示的なスタックで繰り返す。兄弟の失敗では止めず、最初のエラーを返す（失敗があれば、そのフォルダーは消さない）。
-fn remove_handle(root: File) -> io::Result<()> {
-    let mut stack = vec![enter(root)?];
+fn remove_frames(root: Frame) -> io::Result<()> {
+    let mut stack = vec![root];
     // 子の名前を持たせるための組。最上位の名前は使わない。
     let mut names: Vec<Vec<u16>> = vec![Vec::new()];
     loop {
@@ -400,11 +471,13 @@ fn remove_handle(root: File) -> io::Result<()> {
                 note(&mut top.err, &name, e);
                 continue;
             }
-            match open_rel(&top.file, &name).and_then(enter) {
+            match enter_with(|access, share| open_rel(&top.file, &name, access, share)) {
                 Ok(child) => {
                     stack.push(child);
                     names.push(name);
                 }
+                // 列挙の後に消えていたものは、消えたものとして扱う。
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => note(&mut top.err, &name, e),
             }
             continue;
