@@ -1,6 +1,6 @@
 [package]
 name = "antelux"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Windows 起動時に、設定で指定したフォルダーを他のプロセスが触る前に最速で削除する CLI"
 license = "MIT"
