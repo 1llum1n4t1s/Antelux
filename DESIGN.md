@@ -25,4 +25,4 @@ Windows の起動直後は、他のプロセスが TEMP を使い始める前な
 
 - [処理の流れ](docs/design/sweep-flow.md): 読み込み→全件検証→（dry-run で終了）→起動後600秒のガード→退避フォルダーへの rename→複数スレッドでの削除→終了コード（0/1/2）。
 - [不変条件](docs/design/invariants.md): 拒否するパスと保護の例外、ハンドルでの固定、スナップショットの単位、ログの書式と重大度。
-- [設計判断](docs/design/design-decisions.md): Prunlet を使わない・数えない・rename で退避する理由、例外3つ、SYSTEM で動かす理由と信頼の前提、600秒のガード。
+- [設計判断](docs/design/design-decisions.md): 外部の削除ツールを使わない・数えない・rename で退避する理由、例外3つ、SYSTEM で動かす理由と信頼の前提、600秒のガード。

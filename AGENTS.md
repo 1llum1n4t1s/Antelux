@@ -4,7 +4,7 @@ Windows の起動時に、設定したフォルダー（主に TEMP）を最速�
 
 ## 共通の規則
 
-- 削除はAntelux自身が直接行う。Prunletを呼ばない（起動時の速度のため）。ごみ箱を経由しない。消したものは戻せない前提で作る。
+- 削除はAntelux自身が直接行う。外部の削除ツールを呼ばない（起動時の速度のため）。ごみ箱を経由しない。消したものは戻せない前提で作る。
 - 開発中に実データへ向けてよいのは`sweep --dry-run`だけ。実削除は`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`のfixtureでだけ確かめる。テストでも、実在のフォルダーを指す設定は`--dry-run`でだけ使う。
 - 本番のバイナリに、ガード（起動後600秒・対象の検証）を無効にする設定・環境変数を足さない。`--force`が無視できるのは起動後600秒のガードだけで、対象の検証は無効にできない。
 - 保護対象の場所（`%SystemRoot%`・Program Files・ProgramData・ユーザーのフォルダー等）は、環境変数から取らずWin32 APIから取る。
@@ -15,5 +15,5 @@ Windows の起動時に、設定したフォルダー（主に TEMP）を最速�
 - リンク（ジャンクション等）は外すだけで辿らない。
 - 窓を出さない。`#![windows_subsystem = "windows"]`を保つ。
 - Cargo target・TEMP/TMP・fixtureはリポジトリ外の絶対パスへ置く。ビルドは`CARGO_TARGET_DIR=%TEMP%\antelux-build\target`（展開した絶対パス）を指定する。TEMP/TMPは上書き・未設定にしない。リポジトリ直下に`target`を作らない。
-- テストの疑似データは`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`に作る。溜まったら`%TEMP%\antelux-tests`をPrunlet CLIで`delete --recursive`する（開発者の手作業で、Antelux本体は呼ばない）。
+- テストの疑似データは`%TEMP%\antelux-tests\<pid>-<時刻>-<名前>`に作る。溜まったら、中のリンク（ジャンクション等）を外して0件を確かめてから、PowerShellの`Remove-Item -Recurse`で`%TEMP%\antelux-tests`を削除する（開発者の手作業）。
 - コードコメントは日本語。テストを書くかどうかは `refactor-tests` スキルの cccc 基準（同スキルの `scripts/cccc-table.ts` の `low` 列）に従う。
